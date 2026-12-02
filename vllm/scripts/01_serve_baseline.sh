@@ -7,6 +7,9 @@ GPU_UTIL="${GPU_UTIL:-0.50}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-8192}"
 MODEL_REVISION="${MODEL_REVISION:-}"
 
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-}"
+
 PREFIX_CACHING="${PREFIX_CACHING:-default}"
 
 # none = normal serving
@@ -45,6 +48,14 @@ CMD=(
   --generation-config vllm
 )
 
+if [[ -n "$MAX_NUM_BATCHED_TOKENS" ]]; then
+  CMD+=(--max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS")
+fi
+
+if [[ -n "$MAX_NUM_SEQS" ]]; then
+  CMD+=(--max-num-seqs "$MAX_NUM_SEQS")
+fi
+
 if [[ -n "$MODEL_REVISION" ]]; then
   CMD+=(--revision "$MODEL_REVISION")
 fi
@@ -68,6 +79,8 @@ model_revision=$MODEL_REVISION
 port=$PORT
 gpu_memory_utilization=$GPU_UTIL
 max_model_len=$MAX_MODEL_LEN
+max_num_batched_tokens=${MAX_NUM_BATCHED_TOKENS:-default}
+max_num_seqs=${MAX_NUM_SEQS:-default}
 generation_config=vllm
 prefix_caching=$PREFIX_CACHING
 profiler=$PROFILER

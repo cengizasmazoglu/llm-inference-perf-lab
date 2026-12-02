@@ -16,6 +16,9 @@ OUTPUT_LEN="${OUTPUT_LEN:-128}"
 
 SEED="${SEED:-0}"
 
+SLO_TTFT_MS="${SLO_TTFT_MS:-}"
+SLO_TPOT_MS="${SLO_TPOT_MS:-}"
+
 RUN_ID="${RUN_ID:-001_vllm_baseline_$(date -u +%Y%m%dT%H%M%SZ)}"
 RUN_DIR="${RUN_DIR:-vllm/results/raw/$RUN_ID}"
 
@@ -48,12 +51,29 @@ CMD=(
   --metadata "run_id=$RUN_ID"
 )
 
+if [[ -n "$SLO_TTFT_MS" || -n "$SLO_TPOT_MS" ]]; then
+  if [[ -z "$SLO_TTFT_MS" || -z "$SLO_TPOT_MS" ]]; then
+    echo "ERROR: Both SLO thresholds must be specified."
+    exit 1
+  fi
+
+  CMD+=(--goodput
+    "ttft:$SLO_TTFT_MS"
+    "tpot:$SLO_TPOT_MS"
+  )
+fi
+
+if [[ -n "${BENCH_TOKENIZER:-}" ]]; then
+  CMD+=(--tokenizer "$BENCH_TOKENIZER")
+fi
+
 if [[ -n "$MAX_CONCURRENCY" ]]; then
   CMD+=(--max-concurrency "$MAX_CONCURRENCY")
 fi
 
 cat > "$RUN_DIR/benchmark-config.txt" <<EOF
 model=$MODEL
+benchmark_tokenizer=${BENCH_TOKENIZER:-default}
 num_prompts=$NUM_PROMPTS
 num_warmups=$NUM_WARMUPS
 request_rate=$REQUEST_RATE
@@ -64,6 +84,8 @@ output_len=$OUTPUT_LEN
 seed=$SEED
 temperature=0
 ignore_eos=true
+slo_ttft_ms=${SLO_TTFT_MS:-disabled}
+slo_tpot_ms=${SLO_TPOT_MS:-disabled}
 EOF
 
 printf '%q ' "${CMD[@]}" > "$RUN_DIR/benchmark-command.txt"
