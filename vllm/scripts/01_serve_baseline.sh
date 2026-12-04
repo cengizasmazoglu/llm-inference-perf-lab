@@ -3,7 +3,7 @@ set -euo pipefail
 
 MODEL="${MODEL:-Qwen/Qwen2.5-3B-Instruct}"
 PORT="${PORT:-8000}"
-GPU_UTIL="${GPU_UTIL:-0.50}"
+GPU_UTIL="${GPU_UTIL-0.50}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-8192}"
 MODEL_REVISION="${MODEL_REVISION:-}"
 
@@ -43,10 +43,13 @@ CMD=(
   vllm serve "$MODEL"
   --host 0.0.0.0
   --port "$PORT"
-  --gpu-memory-utilization "$GPU_UTIL"
   --max-model-len "$MAX_MODEL_LEN"
   --generation-config vllm
 )
+
+if [[ -n "$GPU_UTIL" ]]; then
+  CMD+=(--gpu-memory-utilization "$GPU_UTIL")
+fi
 
 if [[ -n "$MAX_NUM_BATCHED_TOKENS" ]]; then
   CMD+=(--max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS")
@@ -65,7 +68,7 @@ case "$PREFIX_CACHING" in
     CMD+=(--enable-prefix-caching)
     ;;
   off)
-    CMD+=(--no-enable-prefix-caching)
+    CMD+=("${PREFIX_CACHE_OFF_FLAG:---no-enable-prefix-caching}")
     ;;
 esac
 
@@ -77,7 +80,7 @@ cat > "$RUN_DIR/server-config.txt" <<EOF
 model=$MODEL
 model_revision=$MODEL_REVISION
 port=$PORT
-gpu_memory_utilization=$GPU_UTIL
+gpu_memory_utilization=${GPU_UTIL:-default}
 max_model_len=$MAX_MODEL_LEN
 max_num_batched_tokens=${MAX_NUM_BATCHED_TOKENS:-default}
 max_num_seqs=${MAX_NUM_SEQS:-default}

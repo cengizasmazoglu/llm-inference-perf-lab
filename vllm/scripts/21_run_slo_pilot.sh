@@ -5,7 +5,7 @@ MODEL="Qwen/Qwen2.5-3B-Instruct"
 MODEL_REVISION="aa8e72537993ba99e69dfaafa59ed015b17504d1"
 
 PORT="${PORT:-8000}"
-GPU_UTIL=0.50
+GPU_UTIL="${GPU_UTIL:-}"
 MAX_MODEL_LEN=8192
 
 INPUT_LEN=512
@@ -65,7 +65,7 @@ experiment=slo_pilot
 formal_evidence=false
 model=$MODEL
 model_revision=$MODEL_REVISION
-gpu_memory_utilization=$GPU_UTIL
+gpu_memory_utilization=${GPU_UTIL:-default}
 max_model_len=$MAX_MODEL_LEN
 prefix_caching=off
 input_len=$INPUT_LEN
@@ -130,6 +130,7 @@ run_config() {
   GPU_UTIL="$GPU_UTIL" \
   MAX_MODEL_LEN="$MAX_MODEL_LEN" \
   PREFIX_CACHING=off \
+  PREFIX_CACHE_OFF_FLAG="${PREFIX_CACHE_OFF_FLAG:---disable-prefix-caching}" \
   MAX_NUM_BATCHED_TOKENS="$TOKENS" \
   MAX_NUM_SEQS="$SEQS" \
   setsid bash vllm/scripts/01_serve_baseline.sh &
