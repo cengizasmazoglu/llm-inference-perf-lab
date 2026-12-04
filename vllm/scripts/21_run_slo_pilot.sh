@@ -89,7 +89,7 @@ bash vllm/scripts/00_check_env.sh
 
 echo "=== Capturing runtime CLI ==="
 
-vllm bench serve --help \
+vllm bench serve --help=all \
   > "$EXPERIMENT_DIR/benchmark-help.txt" 2>&1
 
 grep -q -- '--goodput' "$EXPERIMENT_DIR/benchmark-help.txt"

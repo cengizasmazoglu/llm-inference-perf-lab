@@ -41,7 +41,7 @@ esac
 
 CMD=(
   vllm serve "$MODEL"
-  --host 0.0.0.0
+  --host "${HOST:-0.0.0.0}"
   --port "$PORT"
   --max-model-len "$MAX_MODEL_LEN"
   --generation-config vllm

@@ -74,7 +74,7 @@ PY
 
   echo
   echo "=== RUNPOD METADATA ==="
-  env | sort | grep '^RUNPOD_' || true
+  env | sort | grep -E '^RUNPOD_(CPU_COUNT|DC_ID|GPU_COUNT|GPU_NAME|MEM_GB)=' || true
 
 } | tee "$RUN_DIR/system.txt"
 
