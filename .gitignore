@@ -16,3 +16,6 @@ vllm/results/processed/*
 !vllm/results/processed/.gitkeep
 
 .DS_Store
+# Generated Article 2 experiment archives
+02[1-7]_slo_*.tar.gz
+02[1-7]_slo_*.tar.gz.sha256

@@ -265,3 +265,97 @@ Experiment 026:
 
 GPU-runtime validation of the new experimental runners
 remains pending.
+
+## 16. Second Pod deployment: verified corrections
+
+Experimental source commit:
+b1f86c778cc0e4589683a59ea6f5946703abb9f6
+
+### Workspace directory
+
+Pods without persistent storage may not contain
+/workspace.
+
+Before cloning:
+
+    mkdir -p /workspace
+    cd /workspace
+
+### Nsight Systems installation
+
+The CUDA APT repository did not provide the
+expected Nsight CLI packages.
+
+The successful installation used the direct
+NVIDIA Developer Tools Debian package.
+
+Verified Nsight version:
+2026.6.1.251-266139333969v0
+
+Use runpod/install_nsys_article2.sh.
+
+### Generated archives and Git cleanliness
+
+Experiment archives can trigger the clean
+worktree guard.
+
+Generated archives must be ignored without
+deleting experimental evidence or modifying
+tracked experimental source files.
+
+### CUDA capture finalization
+
+The stop_profile endpoint may time out while
+Nsight finalizes its report.
+
+HTTP timeout alone does not establish failure.
+
+Validate the resulting .nsys-rep file and
+confirm that CUDA kernel data is present.
+
+### Final experimental scope
+
+021: SLO pilot — 6 measurements.
+022: Token budget screening — 9 measurements.
+023: Sequence limit screening — 6 measurements.
+024: Formal SLO validation — 18 measurements.
+025: Nsight profiling — 2 measurements.
+
+Total: 41 measured benchmark points.
+
+Experiments 026 and 027 are deferred.
+
+### Final evidence validation
+
+All five archives recovered and checksum verified.
+Formal goodput independently verified: 18/18.
+Prometheus scrape coverage: 100% in all 18 windows.
+Scheduler configuration captures: 6/6.
+Nsight CUDA reports and SQLite exports: 2/2.
+
+No tracked runtime source modifications were made
+during the second Pod session.
+
+### Local analysis utilities
+
+24_analyze_slo.py
+32_analyze_prometheus.py
+33_analyze_nsys.py
+34_plot_article2.py
+
+Five publication figures generated in PNG and SVG.
+
+### Scientific limitations
+
+The tuned configuration improved primary SLO
+goodput in all nine matched formal comparisons.
+
+However, neither configuration consistently
+satisfied the 95% joint SLO requirement at
+any formally tested arrival rate.
+
+Nsight results are diagnostic measurements,
+not uninstrumented performance measurements.
+
+Kernel activity is not SM occupancy or
+memory bandwidth utilization.
