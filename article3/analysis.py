@@ -1,0 +1,360 @@
+import argparse
+from collections import defaultdict
+import csv
+import json
+from pathlib import Path, PurePosixPath
+from statistics import mean, stdev
+import tarfile
+
+from .design import STUDY, SEEDS, Cell
+from .measurement import cost, dispatch, queue_assessment, score
+from .run import qualifies
+from .runtime import METRICS, read_json, samples, write_json
+
+
+def historic(archive):
+    with tarfile.open(archive, "r|gz") as tar:
+        for member in tar:
+            path = PurePosixPath(member.name)
+            if (member.isfile() and path.name == "benchmark.json"
+                    and path.parent.name.startswith("rate_")):
+                data = json.load(tar.extractfile(member))
+                row = score(data, data["num_prompts"], STUDY["gpu"]["a100"]["reference_rate"])
+                reported = data["request_goodput"]
+                yield {
+                    "point": str(path.parent), "requests": data["num_prompts"],
+                    "goodput_verified": abs(row["request_goodput"] - reported) <= .0051,
+                    **row,
+                }
+
+
+def point_rows(root, session):
+    for path in sorted(root.glob("points/*/*/point.json")):
+        row = read_json(path)
+        row.update({"gpu": session["gpu"], "hourly_rate": session["hourly_rate"]})
+        directory = path.parent
+        launch = root / row["launch"]
+        row["measurement_valid"] = False
+        row["queue"] = {"growth": None}
+        row["metrics"] = {}
+        saved = directory / "result.json"
+        row["recorded_summary"] = saved.is_file()
+        if saved.is_file():
+            record = read_json(saved)
+            row["error"] = record.get("error")
+        if not (directory / "benchmark.json").is_file():
+            yield row
+            continue
+        try:
+            raw = read_json(directory / "benchmark.json")
+            row["metrics"] = score(raw, row["count"], row["hourly_rate"])
+        except (OSError, KeyError, ValueError, TypeError):
+            row["error"] = "malformed or incomplete detailed benchmark data"
+            yield row
+            continue
+        schedule = directory / "schedule.json"
+        prom = directory / "prometheus.json"
+        if not schedule.is_file() or not prom.is_file() or not saved.is_file():
+            yield row
+            continue
+        try:
+            workload = read_json(schedule)
+            row["fingerprints"] = {k: workload[k] for k in ("prompt_sha256", "arrival_sha256")}
+            row["dispatch"] = dispatch(raw, workload, row["count"], row["rate"])
+            telemetry = read_json(prom)
+        except (OSError, KeyError, ValueError, TypeError):
+            row["error"] = "malformed dispatch or Prometheus evidence"
+            yield row
+            continue
+        first = row["dispatch"].get("first_send_epoch")
+        last = row["dispatch"].get("last_send_epoch")
+        if first is not None and all(key in telemetry for key in METRICS):
+            row["queue"] = queue_assessment(
+                samples(telemetry["vllm:num_requests_waiting"]), first, last,
+                short=row["phase"] in ("screen", "profile"),
+            )
+            row["observability"] = telemetry_summary(telemetry, first, last)
+        row["effective_config_present"] = (launch / "effective.json").is_file()
+        row["measurement_valid"] = (
+            row["effective_config_present"] and row["metrics"]["evidence_valid"]
+            and row["dispatch"]["passed"] and row["queue"].get("observable", False)
+            and record.get("scrapes_valid", False) and not record.get("missing_metrics")
+        )
+        yield row
+
+
+def telemetry_summary(telemetry, first, last):
+    def window(metric):
+        return [value for timestamp, value in samples(telemetry[metric]) if first <= timestamp <= last]
+
+    def delta(metric):
+        values = window(metric)
+        if len(values) < 2 or any(b < a for a, b in zip(values, values[1:])):
+            return None
+        return values[-1] - values[0]
+
+    result = {}
+    for key, metric in (("running", "vllm:num_requests_running"),
+                        ("waiting", "vllm:num_requests_waiting"),
+                        ("kv_cache", "vllm:kv_cache_usage_perc")):
+        values = window(metric)
+        result[f"{key}_max"] = max(values, default=None)
+        result[f"{key}_mean"] = mean(values) if values else None
+    result["preemptions"] = delta("vllm:num_preemptions_total")
+    for phase in ("queue", "prefill", "decode"):
+        n = delta(f"vllm:request_{phase}_time_seconds_count")
+        total = delta(f"vllm:request_{phase}_time_seconds_sum")
+        result[f"{phase}_mean_ms"] = 1000 * total / n if n and total is not None else None
+    return result
+
+
+def match_workloads(rows):
+    groups = defaultdict(list)
+    for row in rows:
+        if row["phase"] in ("formal", "fallback") and row.get("fingerprints"):
+            groups[(row["rate"], row["seed"], row["count"])].append(row)
+    conflicts = []
+    for key, group in sorted(groups.items()):
+        expected = {tuple(sorted(row["fingerprints"].items())) for row in group}
+        if len(expected) > 1:
+            conflicts.append({"rate": key[0], "seed": key[1], "count": key[2],
+                              "points": [[row["gpu"], row["config"], row["phase"]] for row in group]})
+            for row in group:
+                row["measurement_valid"] = False
+                row["error"] = "matched prompt or normalized arrival schedule differs"
+    return conflicts
+
+
+def aggregate(rows, plans):
+    groups = defaultdict(list)
+    for row in rows:
+        if row["phase"] in ("formal", "fallback"):
+            groups[(row["gpu"], row["phase"], row["config"], row["rate"])].append(row)
+    for gpu, plan in plans.items():
+        for cell in plan["cells"]:
+            groups.setdefault((gpu, "formal", cell["config"], cell["rate"]), [])
+    summary = []
+    for (gpu, phase, config, rate), points in sorted(groups.items()):
+        seeds = sorted(row["seed"] for row in points)
+        valid = [row for row in points if row["measurement_valid"]]
+        complete = seeds == sorted(SEEDS)
+        confirmed = complete and all(qualifies(row) for row in points)
+        totals = sum(row["metrics"]["qualified_tokens"] for row in valid)
+        duration = sum(row["metrics"]["duration_s"] for row in valid)
+        goodput = totals / duration if duration else None
+        hourly = points[0]["hourly_rate"] if points else None
+        attained = [row["metrics"]["joint_attainment"] for row in valid]
+        status = ("confirmed" if confirmed else "valid_negative"
+                  if any(not qualifies(row) for row in valid) else "insufficient_valid_repetitions")
+        summary.append({
+            "gpu": gpu, "phase": phase, "config": config, "rate": rate, "status": status,
+            "seeds": seeds, "valid_repetitions": len(valid), "expected_repetitions": len(SEEDS),
+            "hourly_rate": hourly, "qualified_tokens": totals, "benchmark_seconds": duration,
+            "pooled_token_goodput": goodput, "mean_attainment": mean(attained) if attained else None,
+            "sample_sd_attainment": stdev(attained) if len(attained) > 1 else None,
+            "pooled_cost_per_million": cost(hourly, goodput) if confirmed else None,
+        })
+    return summary
+
+
+def comparison(summary, plans, same_platform_stack):
+    choices = {"A_common": {}, "A_highest_confirmed": {}, "B_selected_tuning": {}}
+    for gpu, plan in plans.items():
+        confirmed = [row for row in summary if row["gpu"] == gpu and row["status"] == "confirmed"]
+        baseline = [row for row in confirmed if row["config"] == "C0"]
+        chosen = plan["roles"].get("tuned")
+        sets = {
+            "A_common": [row for row in baseline if row["rate"] == STUDY["common_rates"][0]],
+            "A_highest_confirmed": baseline,
+            "B_selected_tuning": [row for row in confirmed if chosen and row["config"] == chosen["config"]],
+        }
+        for arm, rows in sets.items():
+            choices[arm][gpu] = max(rows, key=lambda row: (row["rate"], row["pooled_token_goodput"]),
+                                    default=None)
+    result = {"reference_break_even": STUDY["gpu"]["h100"]["reference_rate"]
+              / STUDY["gpu"]["a100"]["reference_rate"]}
+    comparable_search = all(plan.get("tuning_complete", False) for plan in plans.values())
+    for arm, choices_by_gpu in choices.items():
+        entry = {"points": choices_by_gpu, "status": "unresolved"}
+        a100, h100 = (choices_by_gpu.get(gpu) for gpu in ("a100", "h100"))
+        if a100 and h100 and same_platform_stack and (arm != "B_selected_tuning" or comparable_search):
+            ratio = h100["pooled_token_goodput"] / a100["pooled_token_goodput"]
+            threshold = h100["hourly_rate"] / a100["hourly_rate"]
+            entry |= {"status": ("h100_lower_cost" if ratio > threshold else
+                                 "a100_lower_cost" if ratio < threshold else "equal_cost"),
+                      "qualified_goodput_ratio": ratio, "actual_break_even_ratio": threshold}
+        result[arm] = entry
+    return result
+
+
+def stack_matches(sessions, roots):
+    if set(sessions) != {"a100", "h100"}:
+        return False
+    a100, h100 = (sessions[gpu] for gpu in ("a100", "h100"))
+    for key in ("commit", "provider_image"):
+        if a100[key] != h100[key]:
+            return False
+    runtimes = [root / "gpu.json" for root in roots]
+    if not all(path.is_file() for path in runtimes):
+        return False
+    runtime_a, runtime_h = map(read_json, runtimes)
+    if any(runtime_a[key] != runtime_h[key] for key in (
+        "python", "cuda", "packages", "bench_source_sha256",
+    )):
+        return False
+    snapshots = [root / "snapshot.json" for root in roots]
+    if not all(path.is_file() for path in snapshots):
+        return False
+    model_a, model_h = map(read_json, snapshots)
+    return all(model_a[key] == model_h[key] for key in ("model", "revision", "sha256"))
+
+
+def save_csv(path, rows, columns):
+    with path.open("x", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def figures(output, rows, summary):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4), layout="constrained")
+    for gpu, color in (("a100", "#2563a6"), ("h100", "#a13045")):
+        matched = [row for row in rows if row["gpu"] == gpu and row["config"] == "C0"
+                   and row["phase"] in ("screen", "formal", "fallback") and row["metrics"]]
+        for phase, marker in (("screen", "x"), ("formal", "o"), ("fallback", "s")):
+            points = [row for row in matched if row["phase"] == phase and row["measurement_valid"]]
+            if points:
+                axes[0].scatter([row["rate"] for row in points],
+                                [100 * row["metrics"]["joint_attainment"] for row in points],
+                                color=color, marker=marker, label=f"{gpu.upper()} {phase}")
+        qualified = [row for row in summary if row["gpu"] == gpu and row["status"] == "confirmed"]
+        for row in qualified:
+            axes[1].scatter(row["rate"], row["pooled_cost_per_million"], color=color)
+            offset = 6 if gpu == "a100" else -8
+            axes[1].annotate(f'{gpu.upper()} {row["config"]}',
+                             (row["rate"], row["pooled_cost_per_million"]),
+                             xytext=(5, offset), textcoords="offset points", fontsize=8)
+    axes[0].axhline(100 * STUDY["attainment"], color="#444444", linestyle="--", linewidth=1)
+    axes[0].set(title="Common configuration", xlabel="Offered requests/s", ylabel="Joint attainment (%)")
+    if axes[0].get_legend_handles_labels()[0]:
+        axes[0].legend(fontsize=8)
+    axes[1].set(title="Confirmed formal points", xlabel="Offered requests/s",
+                ylabel="GPU rental USD per million qualifying output tokens")
+    if not any(row["status"] == "confirmed" for row in summary):
+        axes[1].text(.5, .5, "No confirmed points", ha="center", transform=axes[1].transAxes)
+    for axis in axes:
+        axis.grid(alpha=.2)
+    for suffix in ("png", "svg"):
+        fig.savefig(output / f"article3-slo-economics.{suffix}", dpi=180)
+    plt.close(fig)
+
+
+def analyze(roots, output, receipts=(), make_figures=True):
+    output.mkdir(parents=True, exist_ok=False)
+    sessions, plans, rows = {}, {}, []
+    for root in roots:
+        session = read_json(root / "session.json")
+        gpu = session["gpu"]
+        if gpu in sessions:
+            raise ValueError(f"duplicate architecture evidence: {gpu}")
+        sessions[gpu] = session
+        plan = root / "formal-plan.json"
+        if plan.is_file():
+            plans[gpu] = read_json(plan)
+        current = list(point_rows(root, session))
+        if plan.is_file():
+            frozen = plans[gpu]
+            cells = {(item["config"], item["rate"]) for item in frozen["cells"]}
+            alternate = frozen.get("fallback")
+            for row in current:
+                key = (row["config"], row["rate"])
+                phase = row["phase"]
+                if phase not in ("formal", "fallback"):
+                    continue
+                if phase == "fallback":
+                    key_ok = alternate is not None and key == (
+                        alternate["cell"]["config"], alternate["cell"]["rate"],
+                    )
+                else:
+                    key_ok = key in cells
+                if (not key_ok or row["seed"] not in SEEDS
+                        or row["count"] != Cell(*key).prompts or frozen["seeds"] != list(SEEDS)):
+                    row["measurement_valid"] = False
+                    row["error"] = "point deviates from frozen protocol"
+        else:
+            for row in current:
+                if row["phase"] in ("formal", "fallback"):
+                    row["measurement_valid"] = False
+                    row["error"] = "formal plan missing"
+        rows.extend(current)
+    conflicts = match_workloads(rows)
+    summary = aggregate(rows, plans)
+    matched_stack = stack_matches(sessions, roots)
+    report = {
+        "platform_stack_matches": matched_stack, "workload_conflicts": conflicts,
+        "comparison": comparison(summary, plans, matched_stack), "formal_cells": summary,
+        "capacity_brackets": {
+            gpu: {cfg: boundary | {
+                "unresolved": boundary["pass"] is None or boundary["fail"] is None
+                or boundary["nonmonotone"],
+            } for cfg, boundary in plan["bracket"].items()} for gpu, plan in plans.items()
+        },
+        "campaign_estimated_compute_usd": (
+            sum(row["estimated_compute_usd"] for row in receipts) if receipts else None
+        ),
+        "campaign_receipts": list(receipts), "sessions": sessions,
+        "tuning_complete": {gpu: plan.get("tuning_complete", False) for gpu, plan in plans.items()},
+    }
+    write_json(output / "report.json", report)
+    write_json(output / "repetitions.json", rows)
+    repetitions = []
+    for row in rows:
+        metrics = row["metrics"]
+        repetitions.append({
+            **row, **metrics, **row.get("observability", {}), **row.get("dispatch", {}),
+            "queue_growth": row["queue"]["growth"],
+            "qualifies": bool(metrics) and qualifies(row) and row["phase"] in ("formal", "fallback"),
+        })
+    save_csv(output / "repetitions.csv", repetitions, (
+        "gpu", "phase", "config", "rate", "seed", "count", "measurement_valid",
+        "qualifies", "queue_growth", "error", "submitted_denominator", "recorded", "missing",
+        "completed", "failed", "duration_s", "joint_attainment", "ttft_attainment", "tpot_attainment",
+        "ttft_p95_ms", "tpot_p95_ms", "request_throughput", "output_token_throughput",
+        "request_goodput", "qualified_tokens", "token_goodput", "hourly_rate", "cost_per_million",
+        "nominal_send_s", "realized_send_s", "realized_rps", "lag_p99_ms", "lag_max_ms",
+        "client_queue_p99_ms", "running_mean", "waiting_mean", "kv_cache_max", "preemptions",
+        "queue_mean_ms", "prefill_mean_ms", "decode_mean_ms",
+    ))
+    if make_figures:
+        figures(output, rows, summary)
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Analyze Article #3 evidence or verify Article #2 goodput")
+    sub = parser.add_subparsers(dest="action", required=True)
+    campaign = sub.add_parser("campaign")
+    campaign.add_argument("runs", type=Path, nargs="+")
+    campaign.add_argument("--output", type=Path, required=True)
+    campaign.add_argument("--receipt", type=Path, action="append", default=[])
+    campaign.add_argument("--no-figures", action="store_true")
+    historical = sub.add_parser("historical")
+    historical.add_argument("archives", type=Path, nargs="+")
+    args = parser.parse_args()
+    if args.action == "historical":
+        rows = [row for archive in args.archives for row in historic(archive)]
+        verified = sum(row["goodput_verified"] for row in rows)
+        print(f"{verified}/{len(rows)} Article #2 points verified")
+        if not rows or verified != len(rows):
+            raise SystemExit(1)
+    else:
+        analyze(args.runs, args.output, [read_json(path) for path in args.receipt],
+                make_figures=not args.no_figures)
+
+
+if __name__ == "__main__":
+    main()
