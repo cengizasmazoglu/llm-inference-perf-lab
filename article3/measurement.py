@@ -50,6 +50,7 @@ def score(result, expected, hourly):
         ttfts.append(ttft_ms)
         ttft_ok = ttft_ms <= STUDY["ttft_ms"] + 1e-9
         counts["ttft_pass"] += ttft_ok
+        counts["ttft_violations"] += not ttft_ok
         if output < 2:
             counts["undefined_tpot"] += 1
             continue
@@ -71,6 +72,7 @@ def score(result, expected, hourly):
         "completed": counts["completed"], "failed": counts["failed"],
         "undefined_tpot": counts["undefined_tpot"], "duration_s": duration,
         "evidence_valid": valid, "ttft_pass": counts["ttft_pass"], "tpot_pass": counts["tpot_pass"],
+        "ttft_violations": counts["ttft_violations"],
         "ttft_attainment": counts["ttft_pass"] / expected,
         "tpot_attainment": counts["tpot_pass"] / expected,
         "joint_pass": counts["joint_pass"], "joint_attainment": counts["joint_pass"] / expected,

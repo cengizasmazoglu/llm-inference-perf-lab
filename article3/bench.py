@@ -1,9 +1,13 @@
 """Record the workload from the pinned vLLM CLI without replacing its scheduler."""
+from contextlib import redirect_stdout, redirect_stderr
+import gc
 import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import time
+import traceback
 
 
 def digest(value):
@@ -58,20 +62,57 @@ class WorkloadCapture:
         }
 
 
-def main():
+def capture_run(serve, invoke, path):
     import numpy as np
-    from vllm.benchmarks import serve
-    from vllm.entrypoints.cli.main import main as cli
+    from .runtime import write_json
 
     original = serve.get_request
     capture = WorkloadCapture(original, np.random.RandomState(), np.random.get_state)
     serve.get_request = capture
     try:
-        cli()
-        path = Path(os.environ["ARTICLE3_SCHEDULE_FILE"])
-        path.write_text(json.dumps(capture.record()) + "\n")
+        invoke()
+        write_json(path, capture.record())
     finally:
         serve.get_request = original
+
+
+def serve_worker(requests, serve, parser):
+    from .runtime import write_json
+
+    for line in requests:
+        operation = json.loads(line)
+        folder = Path(operation["directory"])
+        generation_started = time.monotonic()
+        ok = False
+        with (folder / "benchmark.log").open("x") as log, redirect_stdout(log), redirect_stderr(log):
+            try:
+                arguments = parser.parse_args(operation["args"])
+                capture_run(serve, lambda: serve.main(arguments), folder / "schedule.json")
+                ok = True
+            except (Exception, SystemExit):
+                traceback.print_exc(file=log)
+            finally:
+                # vLLM freezes GC for each run. Release those references before
+                # the next fresh benchmark namespace and event loop.
+                gc.unfreeze()
+        write_json(folder / "client-status.json", {
+            "ok": ok, "worker_wall_seconds": time.monotonic() - generation_started,
+        })
+
+
+def main():
+    from vllm.benchmarks import serve
+
+    if sys.argv[1:] == ["--worker"]:
+        from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+        parser = FlexibleArgumentParser()
+        serve.add_cli_args(parser)
+        serve_worker(sys.stdin, serve, parser)
+    else:
+        from vllm.entrypoints.cli.main import main as cli
+
+        capture_run(serve, cli, Path(os.environ["ARTICLE3_SCHEDULE_FILE"]))
 
 
 if __name__ == "__main__":

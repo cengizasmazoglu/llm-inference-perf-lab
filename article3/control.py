@@ -146,7 +146,8 @@ def checked_image(image, pinned, allow_tag):
 
 def budget(gpu, rate, started, now, prior_cost=0):
     hardware = STUDY["gpu"][gpu]
-    if not math.isfinite(rate) or rate <= 0 or started > now:
+    if (not math.isfinite(rate) or rate <= 0 or not math.isfinite(started) or started > now
+            or not math.isfinite(prior_cost) or prior_cost < 0):
         raise RunError("invalid provider hourly price or creation time")
     cap = hardware["max_minutes"] * hardware["reference_rate"] / 60
     remaining = min(cap, STUDY["budget_usd"] - prior_cost)
@@ -408,12 +409,40 @@ def control(args, provider, folder, bundle, commit, prior_cost):
         raise RunError("session incomplete; inspect the local receipt and recovered evidence")
 
 
+
+def manual_environment(args):
+    if not re.fullmatch(r"article3-" + args.gpu + r"-[a-z0-9-]+", args.name):
+        raise RunError("use an Article #3 run name matching the selected GPU")
+    folder = args.campaign.resolve()
+    bundle = folder / "article3.bundle"
+    if not bundle.is_file():
+        raise RunError("prepare the committed bundle before starting the rental")
+    limit = budget(args.gpu, args.hourly_rate, args.rental_start, time.time(), args.prior_cost)
+    commit = make_bundle(bundle)
+    values = {
+        "RUN": args.name, "GPU": args.gpu, "COMMIT": commit, "IMAGE": LOCKED_IMAGE,
+        "HOURLY_RATE": args.hourly_rate, "RENTAL_START": args.rental_start,
+        "WORK_STOP": limit["work_stop"], "STOP_BY": limit["provider_stop"],
+    }
+    with (folder / "session.env").open("x") as stream:
+        for key, value in values.items():
+            print(f"{key}={shlex.quote(str(value))}", file=stream)
+    print(f"Work cutoff UTC     {iso(limit['work_stop'])}")
+    print(f"Console stop-by UTC {iso(limit['provider_stop'])} (manual; set an alarm)")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("resolve-image")
     prepare = sub.add_parser("prepare")
     prepare.add_argument("--campaign", type=Path, required=True)
+    manual = sub.add_parser("manual-env")
+    manual.add_argument("--gpu", choices=STUDY["gpu"], required=True)
+    manual.add_argument("--name", required=True)
+    manual.add_argument("--campaign", type=Path, required=True)
+    manual.add_argument("--hourly-rate", type=float, required=True)
+    manual.add_argument("--rental-start", type=int, required=True)
+    manual.add_argument("--prior-cost", type=float, default=0)
     reconcile = sub.add_parser("reconcile")
     reconcile.add_argument("--receipt", type=Path, required=True)
     reconcile.add_argument("--archive", type=Path, required=True)
@@ -448,6 +477,9 @@ def main():
                 parser.error("use an evidence directory outside the source checkout")
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             print(make_bundle(folder / "article3.bundle"))
+            return
+        if args.action == "manual-env":
+            manual_environment(args)
             return
         token = os.environ.get("RUNPOD_API_KEY")
         if args.action == "reconcile":

@@ -1,169 +1,146 @@
-# Article #3 fresh-Pod runbook
+# Article #3 manual RunPod runbook
 
-This is the prospective runbook. All commands in the deployment and recovery sections are for a later, separately authorized rental. Article #3 compares A100 SXM 80 GB and H100 SXM 80 GB using the architecture-native FlashAttention implementation under the same serving flags. Article #2 experimental provenance is `b1f86c778cc0e4589683a59ea6f5946703abb9f6`. The new branch starts at `b7dcc9b` for the later deployment and analysis fixes.
+The operator deploys, connects, starts the experiment, verifies the evidence, and stops and terminates the Pod in the console. Use one GPU at a time. The commands in this runbook use a local bundle and do not require account credentials on the workstation or Pod.
 
-## 1. Offline preparation
+## Pod settings
 
-Use the clean `article3-gpu-economics` worktree. Python 3.12 and the existing NumPy and Matplotlib dependencies are sufficient for local validation. The controller uses the Python standard library, Git, SSH and SCP. It does not call any provisioning endpoint.
+| Setting | A100 | H100 |
+| --- | --- | --- |
+| Dedicated name for campaign 01 | `article3-a100-campaign-01` | `article3-h100-campaign-01` |
+| GPU | One `NVIDIA A100-SXM4-80GB` | One `NVIDIA H100 80GB HBM3` |
+| Cloud and rental | Secure Cloud, on-demand | Secure Cloud, on-demand |
+| Reference compute rate | $2.19/h | $4.39/h |
+| Hard allocation at reference rate | 86 min and $3.139 | 83 min and $6.073 |
 
-```bash
-export ARTICLE3_CAMPAIGN="$HOME/dev/article3-evidence/campaign-01"
-python -m unittest discover -s article3/tests -v
-python -m article3.control prepare --campaign "$ARTICLE3_CAMPAIGN"
-python -m article3.control plan --gpu a100
-python -m article3.control plan --gpu h100
-python -m article3.control resolve-image
+Use the same Linux amd64 image on both Pods.
+
+```text
+runpod/vllm-openai@sha256:19abdf19f716c36037fcff14d053951d8c93f3510fb5e5385e5954cb7a0bbc6f
 ```
 
-`prepare` stores a Git bundle outside the checkout. It includes only committed objects reachable from the Article #3 branch. The controller verifies that bundle’s commit before starting work and checks the transfer digest on the Pod.
+Set the container disk to **50 GB** and a **20 GB persistent volume disk** mounted at `/workspace`. Leave the start command blank for the image default. Enable direct SSH with the registered public key and expose only `22/tcp`. Disable Jupyter and terminate-on-exit, leave the Pod unlocked, and leave the user environment empty.
 
-Use the pinned Linux amd64 image `runpod/vllm-openai@sha256:19abdf19f716c36037fcff14d053951d8c93f3510fb5e5385e5954cb7a0bbc6f` on both Pods. It was resolved from the Article #2 tag `runpod/vllm-openai:1.0.1-vllmv0.33.0`. If a new registry lookup differs, keep the committed digest and investigate the tag change. The Article #2 evidence did not retain its original digest. The controller checks the provider-reported image reference, and the runners verify the runtime versions and record package versions, the benchmark source hash, pinned snapshot hashes, and effective configuration.
-
-Optional read-only local evidence checks produce no files in the historical directories.
+## Before deploying on the workstation
 
 ```bash
-python -m article3.analysis historical \
-  "$HOME"/dev/article2-evidence/article2-handoff/*.tar.gz \
-  "$HOME"/dev/article2-evidence/article2-final-handoff/024*.tar.gz
-promtool check config runpod/prometheus-article3.yml
+cd /home/cengiz/dev/llm-inference-perf-lab-article3
+ARTICLE3_RUN=article3-a100-campaign-01
+ARTICLE3_LOCAL="$HOME/dev/article3-evidence/$ARTICLE3_RUN"
+python -m article3.control prepare --campaign "$ARTICLE3_LOCAL" &&
+  (cd "$ARTICLE3_LOCAL" && sha256sum article3.bundle > article3.bundle.sha256)
 ```
 
-## 2. Provision one dedicated Pod at a time
-
-In the RunPod console choose Secure Cloud, on-demand, one full GPU, the image pinned above, blank start command, a 50 GB container disk, and a persistent volume disk mounted at `/workspace` (20 GB is a starting size). Enable direct SSH and expose only `22/tcp`. Use your registered SSH public key and disable Jupyter. Leave the user environment empty. Do not inject the RunPod key, an HF token or unrelated credentials into the Pod.
-
-| Plan | RunPod GPU listing | Example Pod name | Reference rate | Budgeted maximum at reference rate |
-| --- | --- | --- | ---: | ---: |
-| `a100` | `NVIDIA A100-SXM4-80GB` | `article3-a100-campaign-01` | $2.19/h | 86 min |
-| `h100` | `NVIDIA H100 80GB HBM3` | `article3-h100-campaign-01` | $4.39/h | 83 min |
-
-Before deploying, have the bundle, controller command, and provider API access ready. Record the console’s rate and start the controller immediately after the dedicated Pod ID is available. The controller includes time since provider creation in its estimate and applies a provider-side `stopAt` timer before SSH, checkout, or model download. Retain access to the console during deployment. If the timer cannot be verified, the controller attempts to stop the scoped Pod. Use the console to confirm that compute has stopped if teardown cannot be verified.
-
-Use the same protected campaign directory for both GPUs. RunPod credentials stay on the workstation. Enter a scoped key with `pods:read` and `pods:write` without echoing it.
+Record the start immediately before clicking **Deploy** so provisioning and image pull are included.
 
 ```bash
-read -rs -p 'RunPod API key: ' RUNPOD_API_KEY
-printf '\n'
-export RUNPOD_API_KEY
-ARTICLE3_IMAGE='runpod/vllm-openai@sha256:19abdf19f716c36037fcff14d053951d8c93f3510fb5e5385e5954cb7a0bbc6f'
-read -r -p 'A100 Pod ID: ' ARTICLE3_A100_POD
-python -m article3.control run --gpu a100 --pod "$ARTICLE3_A100_POD" \
-  --name article3-a100-campaign-01 --campaign "$ARTICLE3_CAMPAIGN" \
-  --image "$ARTICLE3_IMAGE" --profile
+ARTICLE3_RENTAL_START=$(date +%s)
 ```
 
-Run the H100 plan after the first receipt shows termination and the archive checksum has been verified.
+After deployment, use the console's actual GPU compute rate and direct SSH address and port. Retain the printed UTC deadlines and set workstation alarms. For H100 use `--gpu h100`, its corresponding campaign name and directory, and `--prior-cost` with the A100 compute spend recorded from RunPod.
 
 ```bash
-read -r -p 'H100 Pod ID: ' ARTICLE3_H100_POD
-python -m article3.control run --gpu h100 --pod "$ARTICLE3_H100_POD" \
-  --name article3-h100-campaign-01 --campaign "$ARTICLE3_CAMPAIGN" \
-  --image "$ARTICLE3_IMAGE" --profile
-unset RUNPOD_API_KEY
+read -rp 'Actual GPU compute rate in USD/hour ' ARTICLE3_RATE
+python -m article3.control manual-env --gpu a100 --name "$ARTICLE3_RUN" \
+  --campaign "$ARTICLE3_LOCAL" --rental-start "$ARTICLE3_RENTAL_START" \
+  --hourly-rate "$ARTICLE3_RATE"
+
+read -rp 'Direct SSH destination (user@host) ' ARTICLE3_SSH
+read -rp 'Mapped SSH port ' ARTICLE3_PORT
+scp -P "$ARTICLE3_PORT" "$ARTICLE3_LOCAL"/{article3.bundle,article3.bundle.sha256,session.env} \
+  "$ARTICLE3_SSH:/workspace/" && ssh -p "$ARTICLE3_PORT" "$ARTICLE3_SSH"
 ```
 
-Match the Pod names to the console values exactly. Omit `--profile` on both commands for a performance-only campaign. To allow the optional extra scheduler probe, add `--extra-probe` to both invocations. Supply `--identity /path/to/private-key` only if the registered key is unavailable through the default OpenSSH identities or local agent. SSH host keys use trust on first use and are checked on later connections.
+If the environment command reports an expired work window, stop the Pod in the console. For a new dedicated session, use a new name, evidence directory, and billing start time.
 
-The controller limits each architecture to its reference dollar allocation ($3.139 A100, $6.073 H100), its planned runtime ceiling and the remaining $10 campaign allowance. Higher actual prices shorten the slot. The provider cutoff is set 30 seconds before that computed ceiling, and the runner stops new work five minutes before the verified provider cutoff. The controller retrieves and checks the sealed archive, then requests deletion and verifies that lifecycle state. If it cannot recover the archive, it requests **stop** rather than deleting the persistent volume. The provider timer continues to protect GPU billing if the controller or SSH session is interrupted. Schedule latency and provider accounting can differ from local estimates, so reconcile final billing in the console.
-
-## 3. Frozen workload and decisions
-
-- Same Qwen2.5-3B-Instruct snapshot at `aa8e72537993ba99e69dfaafa59ed015b17504d1`, vLLM 0.33.0, PyTorch 2.14.0+cu130, BF16 weights and KV cache, TP=1, no quantization. Validate exact SKU, 80 GB class memory, compute capability 8.0/9.0, MIG disabled, compatible driver, and a CUDA BF16 operation. The streaming warmup checks inference. FLASH_ATTN is explicit and the startup log must confirm FA2 on A100 or FA3 on H100. Capture effective cache and GPU block counts, scheduler limits and graph settings.
-- The benchmark sends streaming chat at 512 nominal input tokens, 128 expected output tokens, temperature 0, ignore EOS, and no client concurrency cap. The engine uses maximum length 8192, memory utilization 0.92, FCFS, chunked prefill and asynchronous scheduling, with prefix caching off. Actual input and output length distributions come from detailed benchmark results.
-- At burstiness 1.0, the client draws exponential interarrival gaps, sums them and scales the cumulative schedule so the final planned submission occurs at `N/R` seconds. The benchmark uses the upstream 0.33.0 sender and streaming client. Client progress bars are suppressed, and the worker multiprocessing method is fixed to spawn on both GPUs. The observer saves the pre-send RNG state and the ordered requests, then independently reconstructs and fingerprints the exact planned delays after the measured run. It also hashes the ordered prompts or prebuilt messages and length parameters. Analysis requires matching hashes for matching rate, request count and seed across configurations and Pods.
-- C0 **8192/96** starts at **24 and 32 requests/s**. Screening uses seed `0` and 512 requests. A valid, stable point at 95% joint attainment is an exploratory pass. Add up to three common-config probes. Bisect between the highest pass and the nearest observed failure above it until the gap is at most 2 requests/s. With passes only, multiply the largest attempted rate by 1.5 and round down. With failures only, divide the lowest attempted rate by 1.5 and round to the nearest integer. Search limits are 16–108 requests/s. The planner records open or nonmonotone exploratory brackets. It skips further common probes with less than 28 minutes before the work cutoff, and skips the alternative search with less than 34 minutes. Comparison B stays unresolved if either GPU did not complete two valid trials of each alternative.
-- Test C1 **4096/96** and C2 **8192/128** at the same two GPU-local rates, using the pass/fail pair when available. With only passes, use the rates nearest the best observed passing boundary. If no point passed, use the two lowest attempted rates. In the optional extension, give the leader one extra adjacent probe if time permits. Select among passing, valid non-growing points. Prefer 98% attainment, then higher qualified output token goodput, joint attainment, offered rate and lower candidate index, in that order. C0 remains eligible.
-- Write the formal plan before using seeds **101, 202, and 303**. Run C0 at 24 requests/s on both, C0 at the selected local eligible rate, and the selected tuning winner at its eligible rate. Deduplicate identical cells. Without a suitable screening point, omit that cell and retain the common 24 requests/s point. Rotate rate and configuration ordering. Each fresh launch gets 64 warmup requests at 10 requests/s and must return to an observable idle state before measurement. Formal count is `max(2048, ceil(60 × R))` per repetition. Reuse matched held-out seeds across platforms and settings.
-- Freeze one possible lower-rate fallback per GPU from an already-screened passing rate for the same configuration, excluding already planned cells. Use the same ranking and prioritize the tuning selection, then C0’s local selection, then the 24 requests/s anchor. Only a valid negative at the frozen target and sufficient time can trigger those three fallback repetitions. Retain rejected, incomplete, and failed measurements.
-
-### Measurement validity and service compliance
-
-Dispatch validity requires complete timestamps and recorded results, realized send duration within ±2% of the planned send horizon, p99 request-start lag at most 20 ms, maximum lag at most 100 ms, no timestamp more than 20 ms ahead of the reconstructed schedule, and p99 client-side queue delay at most 10 ms. Timings are taken immediately before the HTTP client submits and are not packet timestamps. One-second Prometheus samples must cover at least 95% of the measurement with gaps at most three seconds and all required metrics present. The queue rule discards the first 20% of the arrival window and divides the rest into three equal bins. With sufficient samples, flag sustained growth when both successive median waiting-request increases are at least one and the last median exceeds the first by at least three. Formal windows require at least three samples in each bin. Short screens and traces require at least one sample per bin. The rule is a finite-window backlog check.
-
-Correctly dispatched overload is a valid negative. A request qualifies only when it succeeds, has at least two actual output tokens, and satisfies both TTFT ≤500 ms and TPOT ≤25 ms, where TPOT is `(E2E − TTFT)/(actual output tokens − 1)`. Failed or unrecorded requests earn zero qualifying tokens and remain in the planned request denominator. An incomplete record makes the measurement invalid. Hold **all three** valid repetitions of a cell to at least 95% joint attainment and no sustained backlog growth before confirming it.
-
-Report the highest confirmed tested rate within each arm and the observed run horizon. Compare the steady-operation price per million qualified output tokens from actual token goodput. The pooled cell estimator uses total qualifying tokens divided by total benchmark duration through final completion. At reference prices H100 must exceed **2.0046×** A100’s qualified token goodput to be cheaper. Use actual rates for the observed break-even calculation. Report unresolved comparisons if either GPU lacks a confirmed cell in that arm. Per-run costs for SLO failures are descriptive only. Keep campaign expenditure and diagnostic trace results outside the operating cost comparison.
-
-### Expected paid time
-
-| Stage | A100 min | H100 min |
-| --- | ---: | ---: |
-| Image, workspace and runtime preflight | 10 | 10 |
-| Model and tokenizer download and verification | 8 | 8 |
-| Common screening with restart and warmup | 7 | 7 |
-| Scheduler screening with restarts and warmups | 9 | 9 |
-| Formal repetitions with launches, warmups and request drain | 26 | 23 |
-| Optional matched Nsight capture, smoke and summary | 7 | 7 |
-| Packaging, transfer, verification and teardown | 5 | 5 |
-| Planned total | 72 | 69 |
-| Additional contingency for fallback and delays | 14 | 14 |
-
-At the reference rates the planned stage envelope is **$7.68**. The maximum allocation with contingencies is **$9.21**, before storage. The 30-second provider margin trims the paid runtime targets slightly. The same Pod and cached snapshot are reused throughout each architecture session. Reduce optional work first if setup or formal work runs long. Nsight is last, on C0 at 24 requests/s with 384 requests, and is eligible only with at least seven minutes remaining.
-
-## 4. Recovery and verification
-
-An interrupted controller records the lifecycle and estimated compute spend in `a100/receipt.json` or `h100/receipt.json` under the campaign directory. A partial or failed experimental run can still contain useful evidence. If automatic transfer failed and the Pod is still reachable, use its direct SSH endpoint and exact dedicated Pod name to get the sealed archive. If the timer already stopped it, verify compute has stopped and use a **zero-GPU** recovery session on the same persistent volume if available. Review any separate CPU/storage charges. Keep the Pod stopped when recovery is unavailable and preserve the volume.
+## Launch on the Pod
 
 ```bash
-read -r -p 'Direct SSH host (user@host): ' ARTICLE3_SSH
-read -r -p 'Direct SSH port: ' ARTICLE3_SSH_PORT
-read -r -p 'Exact Article #3 Pod name: ' ARTICLE3_RUN
-mkdir -p "$ARTICLE3_CAMPAIGN/recovered"
-scp -P "$ARTICLE3_SSH_PORT" \
-  "$ARTICLE3_SSH:/workspace/article3/$ARTICLE3_RUN/archives/$ARTICLE3_RUN.tar.gz" \
-  "$ARTICLE3_SSH:/workspace/article3/$ARTICLE3_RUN/archives/$ARTICLE3_RUN.tar.gz.sha256" \
-  "$ARTICLE3_CAMPAIGN/recovered/"
-python -m article3.evidence verify "$ARTICLE3_CAMPAIGN/recovered/$ARTICLE3_RUN.tar.gz"
+(
+  set -e
+  cd /workspace
+  mountpoint -q /workspace
+  source ./session.env
+  test "$(date +%s)" -lt "$WORK_STOP"
+  df -h / /workspace
+
+  if ! command -v git >/dev/null || ! command -v python >/dev/null; then
+    apt-get update
+    apt-get install -y --no-install-recommends git python-is-python3 curl ca-certificates
+  fi
+  sha256sum -c article3.bundle.sha256
+  ARTICLE3_BASE="/workspace/article3/$RUN"
+  mkdir -p "$ARTICLE3_BASE"
+  git clone -q --branch article3-gpu-economics /workspace/article3.bundle "$ARTICLE3_BASE/repo"
+  cd "$ARTICLE3_BASE/repo"
+  git checkout -q --detach "$COMMIT"
+
+  python -m article3.run --manual --gpu "$GPU" \
+    --output "$ARTICLE3_BASE/evidence/$RUN" --cache "$ARTICLE3_BASE/cache" \
+    --archives "$ARTICLE3_BASE/archives" --hourly-rate "$HOURLY_RATE" \
+    --rental-start "$RENTAL_START" --work-stop "$WORK_STOP" --provider-stop "$STOP_BY" \
+    --commit "$COMMIT" --image "$IMAGE"
+)
 ```
 
-If the runner exited before sealing, verify it is stopped and build the archive from the dedicated worktree on the recovery host. If a partial archive exists without a checksum, preserve it separately first so the repack cannot overwrite it.
+The runner verifies the exact GPU SKU, disabled MIG, 80 GB memory class, compute capability 8.0/9.0, driver, BF16, vLLM 0.33.0 and PyTorch 2.14.0+cu130. It installs pinned Prometheus when needed and reuses a complete local model snapshot. It captures effective config and verifies FLASH_ATTN FA2 on A100 and FA3 on H100. Use the exact pinned image in the console. The manual runner records the supplied image reference and checks software versions inside the container.
+
+The runner uses one server for all rates of each screening configuration, reusing the active server for the winner's extra probe when possible. Each formal configuration/seed group retains a fresh, equivalently warmed server. A persistent CPU benchmark worker reuses vLLM imports and gives each point a fresh upstream parser namespace, event loop, and seeded workload. Prometheus range series are fetched in one query per point. Goodput and cost aggregation, plots and SQLite export run locally. Nsight defaults to off. Append `--profile` to both launches only for an approved diagnostic run with time remaining after formal confirmation and fallback.
+
+## Adaptive methodology
+
+- **Comparison A** uses C0 (8192 batched tokens / 96 sequences). Start at 24 and 32 requests/s and use up to three coarse probes within 16–108 requests/s. Expand by 1.5× with only passes, lower by 1.5× with only failures, and bisect a valid pass/fail interval wider than 2 requests/s. Retain the 24 requests/s formal common anchor.
+- **Comparison B** tests C1 (4096/96) and C2 (8192/128) at the same two GPU-local rates. Select the highest exploratory pass and nearest higher valid failure, highest two valid rates with only passes, or lowest two valid rates with only failures. With fewer than two valid C0 rates, the base alternatives use the common anchor pair. Matched points share rate, seed and request count. All exploratory runs use seed 0 and `max(512, ceil(20 × RPS))` requests.
+- **C3 (8192/256)** uses C2's two boundary rates. Expand when at least 90% of the effective sequence cap and positive capacity waiting occur in at least 25% of the same aligned scrapes, with at least four such scrapes, KV use below 90%, and no preemptions. Also expand when a passing C2 converts a matched valid C0 negative into a pass or improves matched qualified token goodput by at least 5% at the upper rate. Match workload fingerprints for that comparison.
+- **C4 (16384 / selected sequence limit)** inherits the sequence limit of the best passing 8192-token C0, C2 or C3 point. Test at that parent's two boundary rates when at least 5% of iterations in queued scrape intervals exceed the inclusive `le=7372` bucket, across at least three observed queued intervals, with KV headroom and TTFT pressure. Both endpoints must show capacity waiting for a queued interval. The TTFT trigger is p95 ≥400 ms or a TTFT violation in at least half of joint failures. The histogram counts computed prompt plus generation tokens. Counter resets, missing series and insufficient observations make the trigger unobservable.
+- **Observability and extra probes.** Discard the first 20% of each send window and require at least 12 aligned healthy samples for expansion. Both GPUs have one additional C0 rate probe and one additional provisional-winner rate probe. Bisect a bracket wider than `max(2 requests/s, 10% of the lower endpoint)` or raise an all-pass edge by 25%, rounded up, with a shared ceiling of 135 requests/s. The same warm-server and budget checks apply to both GPUs. Record resolved or open brackets, invalid points, valid SLO failures, unobservable predicates, and candidates or probes skipped for budget. A resolved exploratory bracket records observed endpoints and width.
+- **Formal confirmation.** Freeze selected cells, search decisions and one eligible lower fallback before using seeds 101, 202 and 303. Confirm the C0 common anchor, the C0 local chosen rate and the tuning winner, with duplicate cells removed. Each repetition uses `max(2048, ceil(60 × RPS))` requests. All three valid repetitions must achieve at least 95% joint attainment with TTFT ≤500 ms, TPOT ≤25 ms, and no sustained backlog growth. Preserve the prior dispatch, queue-validity, and fallback rules. A valid negative at the predefined target can trigger fallback within the time remaining.
+
+The workload is the pinned Qwen2.5-3B-Instruct revision `aa8e72537993ba99e69dfaafa59ed015b17504d1`, BF16 weights/KV, TP=1, no quantization, streaming chat, 512 nominal prompt tokens, 128 expected output tokens, temperature 0, ignore EOS and no client concurrency cap. Chunked prefill and asynchronous FCFS scheduling use 8,192 context and 0.92 GPU memory utilization with prefix cache disabled. The normalized exponential sender and planned-schedule fingerprints follow vLLM 0.33.0. Article #2 provenance is `b1f86c778cc0e4589683a59ea6f5946703abb9f6`.
+
+Per-point output files and offline reports distinguish workload validity from valid SLO failures. If either selected formal point is missing, the economic comparison is unresolved. The report gives the observed qualified-goodput ratio for confirmed points when available and flags incomplete comparable search. Restrict conclusions to tested rates and the observed measurement horizon.
+
+## Runtime and manual budget
+
+Article #2 archived formal points sum to **19m 13s** of benchmark duration across 18 points. The archived stage spans **34m 07s** from the first recorded experiment artifact to the last formal validation. The 18 wrapper windows exceed benchmark durations by **19.12–20.24 seconds** each. Six launches took **43–79 seconds** to effective config capture, plus **19 seconds** of warmup wrapper time each. Setup, networking and live H100 timing remain unknown. The reported 22-minute prior execution is useful context for the benchmark workload.
+
+| Planning case | A100 | H100 | Combined GPU compute |
+| --- | ---: | ---: | ---: |
+| Minimum feasible with fast setup and deduplicated cells | 26 min | 27 min | $2.92 |
+| Realistic target with a cold start and one expansion | 40 min | 42 min | $4.53 |
+| Conservative with both expansions, slower startup, and fallback allowance | 76 min | 74 min | $8.19 |
+| Maximum nominal allocations | 86 min | 83 min | $9.21 |
+
+These are per-second compute estimates at the reference rates, before separately billed storage. The 40/42-minute cases allow roughly 10 minutes for provisioning, model/setup and recovery, 12–14 minutes for launches and warmups, 5–7 minutes for screening workloads, and 10–12 minutes of formal request time. Fast cache/download access and a deduplicated formal grid shorten execution. A second expansion, a cold relaunch, extra-rate prompt generation, fallback and stalled transfers consume the upper allowance. The paid session captures `stage-timing.json`, per-launch timings, and client wall times to refine these estimates.
+
+At $2.19/h the A100 runner stops new work at **80m 30s** after the recorded start. The console stop target is **85m 30s**, allowing five minutes for recovery and a final 30-second margin. At higher actual prices the time limit shortens. H100 also uses the remaining $10 campaign allowance after the earlier recorded spend. **The console target is a manual deadline. Neither `--manual` nor `--provider-stop` schedules a provider stop or stops billing.** Keep the console available and stop promptly after verified transfer or at the target if transfer remains incomplete.
+
+## Evidence recovery and termination
+
+From the workstation after the runner prints `archive ready`. A failed or cut-off run may still contain useful evidence.
 
 ```bash
-cd "/workspace/article3/$ARTICLE3_RUN/repo"
-python -m article3.evidence package \
-  "/workspace/article3/$ARTICLE3_RUN/evidence/$ARTICLE3_RUN" \
-  "/workspace/article3/$ARTICLE3_RUN/archives"
+ARTICLE3_REMOTE="/workspace/article3/$ARTICLE3_RUN/archives"
+scp -P "$ARTICLE3_PORT" \
+  "$ARTICLE3_SSH:$ARTICLE3_REMOTE/$ARTICLE3_RUN.tar.gz" \
+  "$ARTICLE3_SSH:$ARTICLE3_REMOTE/$ARTICLE3_RUN.tar.gz.sha256" "$ARTICLE3_LOCAL/" &&
+python -m article3.evidence verify "$ARTICLE3_LOCAL/$ARTICLE3_RUN.tar.gz"
 ```
 
-After verifying the recovered archive locally, terminate the dedicated Pod in the console and confirm it is gone. Use the original receipt and console billing for reconciliation. The controller blocks a new GPU session while the previous receipt is unresolved. After console termination, reconcile the local receipt using the verified archive. Set the GPU slot to the appropriate architecture.
+After checksum verification, **Stop** the Pod in the console, then select **Terminate** and confirm it is gone. Record actual compute spend for the next session. If transfer is incomplete at the stop target, click **Stop**, leaving the persistent volume available for recovery. If available, use a zero-GPU recovery session after checking its separate CPU/storage charges. Termination deletes the dedicated volume disk.
+
+If the runner exited before sealing and the archive paths are free, run the following on the recovery host with the persistent volume mounted.
 
 ```bash
-ARTICLE3_GPU=a100
-python -m article3.control reconcile \
-  --receipt "$ARTICLE3_CAMPAIGN/$ARTICLE3_GPU/receipt.json" \
-  --archive "$ARTICLE3_CAMPAIGN/recovered/$ARTICLE3_RUN.tar.gz"
+source /workspace/session.env
+ARTICLE3_BASE="/workspace/article3/$RUN"
+cd "$ARTICLE3_BASE/repo"
+python -m article3.evidence package "$ARTICLE3_BASE/evidence/$RUN" "$ARTICLE3_BASE/archives"
 ```
 
-## 5. Offline analysis
-
-```bash
-mkdir -p "$ARTICLE3_CAMPAIGN/extracted"
-python -m article3.evidence extract \
-  "$ARTICLE3_CAMPAIGN/a100/article3-a100-campaign-01.tar.gz" "$ARTICLE3_CAMPAIGN/extracted"
-python -m article3.evidence extract \
-  "$ARTICLE3_CAMPAIGN/h100/article3-h100-campaign-01.tar.gz" "$ARTICLE3_CAMPAIGN/extracted"
-python -m article3.analysis campaign "$ARTICLE3_CAMPAIGN/extracted/"article3-* \
-  --receipt "$ARTICLE3_CAMPAIGN/a100/receipt.json" \
-  --receipt "$ARTICLE3_CAMPAIGN/h100/receipt.json" \
-  --output "$ARTICLE3_CAMPAIGN/analysis"
-```
-
-The report contains per-repetition and pooled results, launch and measurement evidence, joint attainment plots, and the economic comparison for the common load, Comparison A and the selected Comparison B configuration. Use the SHA-256 evidence, raw Prometheus windows, GPU monitor CSVs, CPU allocation records and effective configuration files to investigate discrepancies. Inspect host/driver, CPU and clock differences before attributing a performance difference to the GPU architecture.
-
-Export Nsight diagnostics locally with a compatible Nsight Systems version.
-
-```bash
-nsys export --type sqlite --output /tmp/article3-h100.sqlite \
-  "$ARTICLE3_CAMPAIGN/extracted/article3-h100-campaign-01/launches/profile-C0/profile.nsys-rep"
-python -m article3.trace /tmp/article3-h100.sqlite --flash-version 3 \
-  --output "$ARTICLE3_CAMPAIGN/analysis/h100-trace.json"
-```
-
-Use `--flash-version 2` and the corresponding input and output paths for A100. Kernel classifications are descriptive and architecture-dependent. Kernel timeline activity cannot establish SM occupancy, memory bandwidth or tensor-core utilization.
+Preserve any incomplete archive under a different name before attempting repack, then repeat transfer and verification. Use `python -m article3.evidence extract` and `python -m article3.analysis campaign` locally. Optional Nsight exports can be processed with `article3.trace`. Kernel timeline activity characterizes recorded activity without directly measuring occupancy or bandwidth.
 
 ## References
 
-- [Article #2 reproducibility and workload](https://produckai.com/blog/vllm-slo-tuning-a100/)
-- [vLLM 0.33.0 arrival sampling and completion timing](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/benchmarks/serve.py)
-- [vLLM 0.33.0 attention backend support](https://docs.vllm.ai/en/v0.33.0/design/attention_backends/)
-- [RunPod timer, recovery state transition and termination](https://docs.runpod.io/api-reference-v2/pods/update-a-pod), [state transition](https://docs.runpod.io/api-reference-v2/pods/trigger-a-pod-state-transition), [termination](https://docs.runpod.io/api-reference-v2/pods/terminate-a-pod)
+- [vLLM 0.33.0 benchmark sender](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/benchmarks/serve.py)
+- [vLLM 0.33.0 production metrics](https://docs.vllm.ai/en/v0.33.0/usage/metrics/)
+- [RunPod lifecycle and data retention](https://docs.runpod.io/pods/manage-pods)

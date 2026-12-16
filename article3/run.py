@@ -7,15 +7,16 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
-from dataclasses import asdict
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, replace
 
-from .design import (STUDY, SEEDS, CANDIDATES, Screen, Cell, choose,
+from .design import (STUDY, SEEDS, BASE_ALTERNATIVES, Screen, Cell, choose, expansion_decision,
                      formal_order, formal_plan, next_probe, tuning_rates)
 from .evidence import package
 from .measurement import dispatch, queue_assessment, score
+from .pressure import assessment
 from .runtime import (ROOT, Deadline, Cutoff, RunError, child_env, effective, process,
-                      prometheus_window, read_json, ready, run, samples, url, write_json)
+                      METRICS, prometheus_window, read_json, ready, run, samples, url, write_json)
 
 SERVER = 8000
 PROM = 19090
@@ -47,6 +48,30 @@ class Experiment:
         self.cache = cache
         self.rows = []
         self.diagnostics = []
+        self.configs = STUDY["configs"].copy()
+        self.search = {"expansion": {}, "rate_probes": {}, "budget_limited": []}
+        self.client = None
+        self.client_launches = 0
+        self.client_context = ExitStack()
+        self.timing = {}
+
+    @contextmanager
+    def timed(self, phase):
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self.timing[phase] = round(time.monotonic() - started, 3)
+            write_json(self.root / "stage-timing.json", self.timing)
+
+    def start_benchmark_client(self):
+        self.client_context.close()
+        self.client_launches += 1
+        self.client = self.client_context.enter_context(process(
+            [PYTHON, "-m", "article3.bench", "--worker"],
+            self.root / f"benchmark-client-{self.client_launches}.log", self.env,
+            stdin=subprocess.PIPE,
+        ))
 
     def setup(self):
         self.deadline.require()
@@ -62,9 +87,12 @@ class Experiment:
             "experiment": self.root.name, "gpu": args.gpu, "commit": sha,
             "article2_source": STUDY["article2_source"], "hourly_rate": args.hourly_rate,
             "provider_image": args.image, "provider_stop_epoch": args.provider_stop,
+            "stop_mode": "manual_console" if args.manual else "provider_timer",
+            "profile_requested": args.profile,
             "work_stop_epoch": args.work_stop, "rental_start_epoch": args.rental_start,
         })
         write_json(self.root / "study.json", STUDY)
+        write_json(self.root / "scheduler-configs.json", self.configs)
         run(["bash", "runpod/bootstrap_article3.sh"], self.root / "bootstrap.log",
             self.install_env, self.deadline, 600)
         for cmd, filename in (
@@ -82,11 +110,12 @@ class Experiment:
         run([PYTHON, "-m", "article3.runtime", "fetch", str(self.root)],
             self.root / "download.log", self.env | {"HF_HUB_OFFLINE": "0"}, self.deadline, 600)
         self.snapshot = read_json(self.root / "snapshot.json")["path"]
+        self.start_benchmark_client()
 
     def bench(self, point, count, rate, seed, *, profile=False):
         self.deadline.require(count / rate + 25)
-        command = [
-            PYTHON, "-m", "article3.bench", "bench", "serve", "--backend", "openai-chat",
+        arguments = [
+            "--backend", "openai-chat",
             "--model", STUDY["model"], "--tokenizer", self.snapshot, "--host", "127.0.0.1",
             "--port", str(SERVER), "--endpoint", "/v1/chat/completions",
             "--dataset-name", "random", "--random-input-len", str(STUDY["input_tokens"]),
@@ -99,12 +128,34 @@ class Experiment:
             "--disable-tqdm",
         ]
         if profile:
-            command.append("--profile")
-        write_json(point / "benchmark-command.json", command)
-        run(command, point / "benchmark.log",
-            self.env | {"ARTICLE3_SCHEDULE_FILE": str(point / "schedule.json")},
-            self.deadline, count / rate + (120 if profile else 80))
-        return read_json(point / "benchmark.json")
+            arguments.append("--profile")
+        write_json(point / "benchmark-command.json", ["vllm", "bench", "serve", *arguments])
+        if self.client is None or self.client.poll() is not None:
+            self.start_benchmark_client()
+        started = time.monotonic()
+        limit = count / rate + (120 if profile else 80)
+        status = point / "client-status.json"
+        try:
+            payload = json.dumps({"directory": str(point), "args": arguments}) + "\n"
+            self.client.stdin.write(payload.encode())
+            self.client.stdin.flush()
+            while not status.is_file():
+                self.deadline.require()
+                if self.client.poll() is not None:
+                    raise RunError("benchmark worker exited")
+                if time.monotonic() - started >= limit:
+                    raise RunError("benchmark worker timed out")
+                time.sleep(.05)
+            if not read_json(status)["ok"]:
+                raise RunError("benchmark worker failed; see the point log")
+            return read_json(point / "benchmark.json")
+        except (Cutoff, OSError, RunError, ValueError):
+            # A timed-out event loop must never dispatch into a later point.
+            self.client_context.close()
+            self.client = None
+            raise
+        finally:
+            write_json(point / "client-wall-time.json", {"seconds": time.monotonic() - started})
 
     def wait_empty(self, seconds=8):
         limit = time.monotonic() + seconds
@@ -126,7 +177,7 @@ class Experiment:
     def server(self, name, config, warmup_seed=0, *, profile=False):
         directory = self.root / "launches" / name
         directory.mkdir(parents=True, exist_ok=False)
-        tokens, seqs = STUDY["configs"][config]
+        tokens, seqs = self.configs[config]
         command = [
             "vllm", "serve", self.snapshot, "--tokenizer", self.snapshot,
             "--served-model-name", STUDY["model"], "--host", "127.0.0.1", "--port", str(SERVER),
@@ -136,6 +187,10 @@ class Experiment:
             "--disable-prefix-caching", "--enable-chunked-prefill", "--async-scheduling",
             "--scheduling-policy", "fcfs", "--generation-config", "vllm",
             "--max-num-batched-tokens", str(tokens), "--max-num-seqs", str(seqs),
+            "--custom-histogram-buckets", json.dumps({"iteration_tokens": [
+                1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096,
+                STUDY["expansion_token_bucket"], 8192, 16384,
+            ]}),
         ]
         if profile:
             command = [
@@ -148,16 +203,22 @@ class Experiment:
         write_json(directory / "server-command.json", command)
         log = directory / "server.log"
         with process(command, log, self.env) as proc:
+            started = time.monotonic()
             ready(proc, SERVER, "/health", self.deadline, seconds=150)
             config_record = effective(json.loads(url(SERVER, "/server_info?config_format=json")),
-                                      log.read_text(errors="replace"), self.args.gpu, config)
+                                      log.read_text(errors="replace"), self.args.gpu, config, self.configs)
             write_json(directory / "effective.json", config_record)
+            ready_at = time.monotonic()
             warmup = directory / "warmup"
             warmup.mkdir()
             warm = self.bench(warmup, STUDY["warmup_requests"], STUDY["warmup_rate"], warmup_seed)
             if warm["completed"] != STUDY["warmup_requests"] or warm["failed"]:
                 raise RunError("streaming warmup did not complete successfully")
             self.wait_empty()
+            write_json(directory / "launch-timing.json", {
+                "startup_seconds": ready_at - started,
+                "warmup_seconds": time.monotonic() - ready_at,
+            })
             yield directory
             if profile:
                 report = directory / "profile.nsys-rep"
@@ -188,7 +249,8 @@ class Experiment:
                 first = row["dispatch"]["first_send_epoch"]
                 last = row["dispatch"]["last_send_epoch"]
                 end = max(last, schedule["wall_origin"] + result["duration"])
-                telemetry = prometheus_window(PROM, first - 2, end, self.deadline)
+                telemetry = prometheus_window(PROM, first - 2, end, self.deadline,
+                                              pressure=phase == "screen")
                 write_json(directory / "prometheus.json", telemetry)
                 row["queue"] = queue_assessment(
                     samples(telemetry["vllm:num_requests_waiting"]), first, last,
@@ -201,66 +263,181 @@ class Experiment:
                          and max((b[0] - a[0] for a, b in zip(up, up[1:])), default=0) <= 3)
                 row["scrapes_valid"] = up_ok
                 row["missing_metrics"] = [key for key, value in telemetry.items()
-                                          if not samples(value)]
+                                          if key in METRICS and not samples(value)]
                 row["measurement_valid"] = (
                     row["dispatch"]["passed"] and row["metrics"]["evidence_valid"]
                     and row["queue"]["observable"] and up_ok and not row["missing_metrics"]
                 )
+                if phase == "screen":
+                    try:
+                        row["pressure"] = assessment(telemetry, first, last, self.configs[cell.config][1])
+                    except (KeyError, ValueError, TypeError) as error:
+                        row["pressure"] = {"reason": f"unobservable telemetry ({type(error).__name__})"}
         except (RunError, OSError, ValueError, KeyError) as error:
             row["error"] = str(error)
         finally:
             write_json(directory / "result.json", row)
         return row
 
+    def save_search(self):
+        write_json(self.root / "screening.json", [
+            asdict(row) | {"status": row.status} for row in self.rows
+        ])
+        write_json(self.root / "search-progress.json", self.search)
+
     def screen(self, config, rate, launch):
         print(f"screen {config} {rate} RPS", flush=True)
-        row = self.point("screen", Cell(config, rate), STUDY["exploration_seed"],
-                         launch, STUDY["screen_requests"])
-        self.rows.append(Screen(config, rate, row["metrics"].get("joint_attainment", 0),
-                                row["metrics"].get("token_goodput", 0), row["measurement_valid"],
-                                row["queue"]["growth"]))
+        cell = Cell(config, rate)
+        row = self.point("screen", cell, STUDY["exploration_seed"], launch, cell.screen_prompts)
+        metrics = row["metrics"]
+        unqualified = cell.screen_prompts - metrics.get("joint_pass", 0)
+        ttft_pressure = ((metrics.get("ttft_p95_ms") or 0) >= 400
+                         or (unqualified > 0 and metrics.get("ttft_violations", 0) * 2 >= unqualified))
+        self.rows.append(Screen(config, rate, metrics.get("joint_attainment", 0),
+                                metrics.get("token_goodput", 0), row["measurement_valid"],
+                                row["queue"]["growth"], row.get("fingerprints", {}),
+                                row.get("pressure", {}), ttft_pressure))
+        current = self.rows[-1]
+        matched = [item for item in self.rows if item.rate == rate and item.valid and item.fingerprints]
+        if len({tuple(sorted(item.fingerprints.items())) for item in matched}) > 1:
+            self.rows = [replace(item, valid=False) if item in matched else item for item in self.rows]
+            self.search.setdefault("workload_mismatches", []).append(
+                {"rate": rate, "configs": [item.config for item in matched]}
+            )
+        elif current.valid and not current.fingerprints:
+            self.rows[-1] = replace(current, valid=False)
+        self.save_search()
+
+    def for_config(self, config):
+        return [row for row in self.rows if row.config == config]
+
+    def search_fits(self, config, rates, *, launches=0, may_change_winner=False):
+        plan = formal_plan(self.rows)
+        reserve = estimate_formal(plan)
+        fallback_reserve = estimate_formal({"cells": [plan["fallback"]["cell"]]}) if plan["fallback"] else 0
+        if may_change_winner and config in ("C3", "C4"):
+            fallback_reserve = max(fallback_reserve, estimate_formal({"cells": [asdict(Cell(config, min(rates)))]}))
+        reserve += fallback_reserve
+        if may_change_winner:
+            # A newly selected configuration can add one formal launch per
+            # seed when the current tuning selection shares the C0 server.
+            current = plan["roles"].get("tuned")
+            extra = estimate_formal({"cells": [asdict(Cell(config, min(rates)))]})
+            if current and current["config"] != "C0":
+                extra -= estimate_formal({"cells": [current]})
+            reserve += max(0, extra)
+        probes = sum(Cell(config, rate).screen_prompts / rate + 22 for rate in rates)
+        return self.deadline.remaining() > reserve + 30 + launches * 100 + probes
+
+    def budget_skip(self, config):
+        if config not in self.search["budget_limited"]:
+            self.search["budget_limited"].append(config)
+
+    def extra_probe(self, role, config, launch):
+        rate = next_probe(self.for_config(config), extra=True)
+        decision = {"config": config, "rate": rate}
+        self.search["rate_probes"][role] = decision
+        if rate is None:
+            decision["status"] = "no_eligible_rate"
+        elif not self.search_fits(config, [rate], launches=int(launch is None),
+                                  may_change_winner=role == "tuned"):
+            decision["status"] = "budget_limited"
+            self.budget_skip(config)
+        else:
+            decision["status"] = "attempted"
+            if launch is None:
+                with self.server(f"screen-extra-{role}-{config}", config) as fresh:
+                    self.screen(config, rate, fresh)
+            else:
+                self.screen(config, rate, launch)
+            decision["status"] = self.rows[-1].status
+        self.save_search()
 
     def common_screening(self):
+        anchors = STUDY["common_rates"]
+        if not self.search_fits("C0", anchors, launches=1):
+            self.budget_skip("C0")
+            return
         with self.server("screen-C0", "C0") as launch:
-            for rate in STUDY["common_rates"]:
+            for rate in anchors:
                 self.screen("C0", rate, launch)
             for _ in range(STUDY["screen_probes"]):
-                rate = next_probe(self.rows)
-                if rate is None or self.deadline.remaining() < 28 * 60:
+                rate = next_probe(self.for_config("C0"))
+                if rate is None:
+                    break
+                if not self.search_fits("C0", [rate]):
+                    self.budget_skip("C0")
                     break
                 self.screen("C0", rate, launch)
+            self.extra_probe("controlled", "C0", launch)
+
+    def screen_configuration(self, config, rates, servers):
+        servers.close()
+        try:
+            launch = servers.enter_context(self.server(f"screen-{config}", config))
+            for rate in rates:
+                self.screen(config, rate, launch)
+            return launch
+        except (RunError, OSError, ValueError, KeyError) as error:
+            self.diagnostics.append({"stage": f"screen-{config}", "error": str(error)})
+            servers.close()
+            return None
+
     def screening(self):
         try:
             self.common_screening()
         except (RunError, OSError, ValueError, KeyError) as error:
             self.diagnostics.append({"stage": "screen-C0", "error": str(error)})
-        if len(self.rows) < 2:
-            return
-        if self.deadline.remaining() < 34 * 60:
-            self.diagnostics.append({"stage": "scheduler_search", "status": "skipped_to_preserve_formal"})
-            return
-        rates = tuning_rates(self.rows)
-        other_configs = CANDIDATES[1:] if self.args.gpu == "a100" else CANDIDATES[:0:-1]
-        for config in other_configs:
-            try:
-                with self.server(f"screen-{config}", config) as launch:
-                    for rate in rates:
-                        self.screen(config, rate, launch)
-            except (RunError, OSError, ValueError, KeyError) as error:
-                self.diagnostics.append({"stage": f"screen-{config}", "error": str(error)})
-        # The optional extension uses the same deterministic opportunity per GPU.
-        selected = choose(self.rows)
-        if (selected and selected.config != "C0" and selected.rate == max(rates)
-                and self.args.extra_probe):
-            observed_config = [r for r in self.rows if r.config == selected.config]
-            proposed = next_probe(observed_config)
-            if proposed is not None and self.deadline.remaining() > estimate_formal(formal_plan(self.rows)) + 145:
-                name = f"screen-extension-{selected.config}"
+        rates = tuning_rates(self.for_config("C0"))
+        if len(rates) < 2:
+            rates = STUDY["common_rates"]
+        order = BASE_ALTERNATIVES if self.args.gpu == "a100" else BASE_ALTERNATIVES[::-1]
+        with ExitStack() as servers:
+            active_name, active_launch = None, None
+            for index, config in enumerate(order):
+                remaining = len(order) - index
+                if not self.search_fits(config, rates * remaining, launches=remaining,
+                                        may_change_winner=True):
+                    for skipped in order[index:]:
+                        self.budget_skip(skipped)
+                    break
+                active_name = config
+                active_launch = self.screen_configuration(config, rates, servers)
+
+            for candidate in ("C3", "C4"):
+                decision = expansion_decision(candidate, self.rows)
+                self.search["expansion"][candidate] = decision
+                if decision["status"] != "triggered":
+                    continue
+                rates = decision["rates"]
+                if not self.search_fits(candidate, rates, launches=1, may_change_winner=True):
+                    self.budget_skip(candidate)
+                    decision["status"] = "budget_limited"
+                    continue
+                if candidate == "C4":
+                    self.configs[candidate] = [STUDY["expansion_batched_tokens"],
+                                               self.configs[decision["parent"]][1]]
+                    write_json(self.root / "scheduler-configs.json", self.configs)
+                decision["config"] = self.configs[candidate]
+                active_name = candidate
+                active_launch = self.screen_configuration(candidate, rates, servers)
+                candidate_rows = self.for_config(candidate)
+                decision["measurements"] = {row.rate: row.status for row in candidate_rows}
+                decision["status"] = ("tested" if len(candidate_rows) == len(rates)
+                                      and all(row.status != "invalid_measurement" for row in candidate_rows)
+                                      else "invalid_measurement")
+
+            winner = choose(self.rows)
+            if winner:
+                launch = active_launch if winner.config == active_name else None
+                if launch is None:
+                    servers.close()
                 try:
-                    with self.server(name, selected.config) as launch:
-                        self.screen(selected.config, proposed, launch)
-                except (RunError, OSError) as error:
-                    self.diagnostics.append({"stage": "optional_extension", "error": str(error)})
+                    self.extra_probe("tuned", winner.config, launch)
+                except (RunError, OSError, ValueError, KeyError) as error:
+                    self.search["rate_probes"]["tuned"]["status"] = "invalid_measurement"
+                    self.diagnostics.append({"stage": "tuned-rate-probe", "error": str(error)})
+        self.save_search()
 
     def formal(self, plan, phase="formal"):
         results = []
@@ -320,7 +497,8 @@ class Experiment:
             self.diagnostics.append({"stage": "profile", "error": str(error)})
 
     def execute(self):
-        self.setup()
+        with self.timed("setup"):
+            self.setup()
         prom_config = ROOT / "runpod/prometheus-article3.yml"
         run(["promtool", "check", "config", str(prom_config)], self.root / "promtool.log",
             self.env, self.deadline, 25)
@@ -329,15 +507,20 @@ class Experiment:
             "--storage.tsdb.path=" + str(self.cache / f"prom-{self.root.name}"),
             f"--web.listen-address=127.0.0.1:{PROM}",
         ]
-        with process(command, self.root / "prometheus.log", self.env) as prom:
+        with self.client_context, process(command, self.root / "prometheus.log", self.env) as prom:
             ready(prom, PROM, "/-/ready", self.deadline, seconds=30)
-            self.screening()
-            write_json(self.root / "screening.json", [asdict(row) for row in self.rows])
-            plan = formal_plan(self.rows)
+            with self.timed("screening"):
+                self.screening()
+            plan = formal_plan(self.rows, self.search)
+            plan["configs"] = self.configs
             write_json(self.root / "formal-plan.json", plan)
-            results = self.formal(plan)
-            self.maybe_fallback(plan, results)
-            self.profile()
+            with self.timed("formal"):
+                results = self.formal(plan)
+            with self.timed("fallback"):
+                self.maybe_fallback(plan, results)
+            if self.args.profile:
+                with self.timed("profile"):
+                    self.profile()
 
 
 def main():
@@ -350,15 +533,16 @@ def main():
     parser.add_argument("--commit", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--profile", action="store_true")
-    parser.add_argument("--extra-probe", action="store_true")
+    parser.add_argument("--manual", action="store_true", help="provider-stop is a manual console stop target")
+    parser.add_argument("--extra-probe", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if (not args.output.name.startswith(f"article3-{args.gpu}-")
             or not args.rental_start < args.work_stop < args.provider_stop
             or not math.isfinite(args.hourly_rate) or args.hourly_rate <= 0):
         parser.error("invalid authorized session parameters")
-    # The remote wrapper enters this process using exec, so SSH recovery can signal it.
+    # Signal the runner so it can seal the evidence before exiting.
     def stop(_signal, _frame):
-        raise Cutoff("controller requested recovery")
+        raise Cutoff("operator requested recovery")
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGHUP, stop)
@@ -369,11 +553,18 @@ def main():
         session.execute()
     except Cutoff as error:
         status, code = str(error), 2
+        session.search["work_cutoff"] = True
+        for candidate, decision in session.search["expansion"].items():
+            if decision["status"] == "triggered":
+                session.budget_skip(candidate)
+                decision["status"] = "budget_limited"
     except (RunError, OSError, KeyError, ValueError) as error:
         status, code = str(error), 1
     finally:
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
+        session.client_context.close()
+        session.save_search()
         write_json(session.root / "outcome.json", {"status": status, "diagnostics": session.diagnostics})
         archive = package(session.root, args.archives)
         print(f"archive ready {archive}", flush=True)

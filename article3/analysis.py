@@ -7,6 +7,7 @@ from statistics import mean, stdev
 import tarfile
 
 from .design import STUDY, SEEDS, Cell
+from .pressure import assessment
 from .measurement import cost, dispatch, queue_assessment, score
 from .run import qualifies
 from .runtime import METRICS, read_json, samples, write_json
@@ -74,7 +75,14 @@ def point_rows(root, session):
                 short=row["phase"] in ("screen", "profile"),
             )
             row["observability"] = telemetry_summary(telemetry, first, last)
-        row["effective_config_present"] = (launch / "effective.json").is_file()
+        effective_path = launch / "effective.json"
+        row["effective_config_present"] = effective_path.is_file()
+        if row["phase"] == "screen":
+            row["expansion_pressure"] = record.get("pressure")
+            config = read_json(effective_path).get("scheduler", {}) if effective_path.is_file() else {}
+            cap = config.get("max_num_active_seqs") or config.get("max_num_seqs")
+            if first is not None and cap and row.get("expansion_pressure") is not None:
+                row["expansion_pressure"] = assessment(telemetry, first, last, cap)
         row["measurement_valid"] = (
             row["effective_config_present"] and row["metrics"]["evidence_valid"]
             and row["dispatch"]["passed"] and row["queue"].get("observable", False)
@@ -111,13 +119,14 @@ def telemetry_summary(telemetry, first, last):
 def match_workloads(rows):
     groups = defaultdict(list)
     for row in rows:
-        if row["phase"] in ("formal", "fallback") and row.get("fingerprints"):
-            groups[(row["rate"], row["seed"], row["count"])].append(row)
+        if row["phase"] in ("screen", "formal", "fallback") and row.get("fingerprints"):
+            kind = "screen" if row["phase"] == "screen" else "formal"
+            groups[(kind, row["rate"], row["seed"], row["count"])].append(row)
     conflicts = []
     for key, group in sorted(groups.items()):
         expected = {tuple(sorted(row["fingerprints"].items())) for row in group}
         if len(expected) > 1:
-            conflicts.append({"rate": key[0], "seed": key[1], "count": key[2],
+            conflicts.append({"kind": key[0], "rate": key[1], "seed": key[2], "count": key[3],
                               "points": [[row["gpu"], row["config"], row["phase"]] for row in group]})
             for row in group:
                 row["measurement_valid"] = False
@@ -177,12 +186,17 @@ def comparison(summary, plans, same_platform_stack):
     for arm, choices_by_gpu in choices.items():
         entry = {"points": choices_by_gpu, "status": "unresolved"}
         a100, h100 = (choices_by_gpu.get(gpu) for gpu in ("a100", "h100"))
-        if a100 and h100 and same_platform_stack and (arm != "B_selected_tuning" or comparable_search):
+        if a100 and h100 and same_platform_stack:
             ratio = h100["pooled_token_goodput"] / a100["pooled_token_goodput"]
             threshold = h100["hourly_rate"] / a100["hourly_rate"]
-            entry |= {"status": ("h100_lower_cost" if ratio > threshold else
-                                 "a100_lower_cost" if ratio < threshold else "equal_cost"),
-                      "qualified_goodput_ratio": ratio, "actual_break_even_ratio": threshold}
+            observed = ("h100_lower_cost" if ratio > threshold else
+                        "a100_lower_cost" if ratio < threshold else "equal_cost")
+            entry |= {"observed_cost_order": observed, "qualified_goodput_ratio": ratio,
+                      "actual_break_even_ratio": threshold}
+            if arm != "B_selected_tuning" or comparable_search:
+                entry["status"] = observed
+            else:
+                entry["reason"] = "incomplete_comparable_search"
         result[arm] = entry
     return result
 
@@ -255,7 +269,7 @@ def figures(output, rows, summary):
 
 def analyze(roots, output, receipts=(), make_figures=True):
     output.mkdir(parents=True, exist_ok=False)
-    sessions, plans, rows = {}, {}, []
+    sessions, plans, searches, rows = {}, {}, {}, []
     for root in roots:
         session = read_json(root / "session.json")
         gpu = session["gpu"]
@@ -265,6 +279,8 @@ def analyze(roots, output, receipts=(), make_figures=True):
         plan = root / "formal-plan.json"
         if plan.is_file():
             plans[gpu] = read_json(plan)
+        progress = root / "search-progress.json"
+        searches[gpu] = read_json(progress) if progress.is_file() else plans.get(gpu, {}).get("search", {})
         current = list(point_rows(root, session))
         if plan.is_file():
             frozen = plans[gpu]
@@ -292,6 +308,20 @@ def analyze(roots, output, receipts=(), make_figures=True):
                     row["error"] = "formal plan missing"
         rows.extend(current)
     conflicts = match_workloads(rows)
+    for conflict in conflicts:
+        if conflict["kind"] == "screen":
+            for gpu, _, _ in conflict["points"]:
+                if gpu in plans:
+                    plans[gpu]["tuning_complete"] = False
+    for row in rows:
+        if not row["measurement_valid"]:
+            row["measurement_status"] = "invalid_measurement"
+        elif row["metrics"]["joint_attainment"] < STUDY["attainment"]:
+            row["measurement_status"] = "valid_slo_failure"
+        elif row["queue"]["growth"]:
+            row["measurement_status"] = "valid_backlog_growth"
+        else:
+            row["measurement_status"] = "pass"
     summary = aggregate(rows, plans)
     matched_stack = stack_matches(sessions, roots)
     report = {
@@ -307,6 +337,8 @@ def analyze(roots, output, receipts=(), make_figures=True):
             sum(row["estimated_compute_usd"] for row in receipts) if receipts else None
         ),
         "campaign_receipts": list(receipts), "sessions": sessions,
+        "search": searches,
+        "scheduler_configs": {gpu: plan.get("configs", {}) for gpu, plan in plans.items()},
         "tuning_complete": {gpu: plan.get("tuning_complete", False) for gpu, plan in plans.items()},
     }
     write_json(output / "report.json", report)
@@ -320,7 +352,7 @@ def analyze(roots, output, receipts=(), make_figures=True):
             "qualifies": bool(metrics) and qualifies(row) and row["phase"] in ("formal", "fallback"),
         })
     save_csv(output / "repetitions.csv", repetitions, (
-        "gpu", "phase", "config", "rate", "seed", "count", "measurement_valid",
+        "gpu", "phase", "config", "rate", "seed", "count", "measurement_valid", "measurement_status",
         "qualifies", "queue_growth", "error", "submitted_denominator", "recorded", "missing",
         "completed", "failed", "duration_s", "joint_attainment", "ttft_attainment", "tpot_attainment",
         "ttft_p95_ms", "tpot_p95_ms", "request_throughput", "output_token_throughput",

@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
 from .design import STUDY
+from .pressure import PRESSURE_METRICS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,13 +84,18 @@ class Deadline:
 
 
 @contextmanager
-def process(command, log, env, cwd=ROOT):
+def process(command, log, env, cwd=ROOT, stdin=None):
     with log.open("xb") as output:
         proc = subprocess.Popen(command, cwd=cwd, env=env, stdout=output,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+                                stderr=subprocess.STDOUT, start_new_session=True, stdin=stdin)
         try:
             yield proc
         finally:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
@@ -185,7 +191,7 @@ def gpu_record(gpu):
                        "cuda": torch.version.cuda, "bench_source_sha256": file_digest(Path(serve.__file__))}
 
 
-def effective(data, log, gpu, config):
+def effective(data, log, gpu, config, configs=None):
     full = data["vllm_config"]
     scheduler = full["scheduler_config"]
     cache = full["cache_config"]
@@ -193,7 +199,7 @@ def effective(data, log, gpu, config):
     compilation = full["compilation_config"]
     model = full["model_config"]
     parallel = full["parallel_config"]
-    tokens, seqs = STUDY["configs"][config]
+    tokens, seqs = (STUDY["configs"] if configs is None else configs)[config]
     rate_checks = {
         "max_num_batched_tokens": tokens, "max_num_seqs": seqs, "enable_chunked_prefill": True,
         "async_scheduling": True, "policy": "fcfs",
@@ -240,20 +246,23 @@ def effective(data, log, gpu, config):
     }
 
 
-def prometheus_window(port, start, end, deadline):
-    result = {}
+def prometheus_window(port, start, end, deadline, *, pressure=False):
+    metrics = METRICS + PRESSURE_METRICS if pressure else METRICS
+    deadline.require(2)
     duration = max(1, int(end - start) + 2)
-    for metric in METRICS:
-        deadline.require(2)
-        query = urlencode({"query": f'{metric}{{job="vllm"}}[{duration}s]', "time": end})
-        response = json.loads(url(port, f"/api/v1/query?{query}", timeout=2))
-        if response["status"] != "success":
-            raise RunError("Prometheus range query failed")
-        result[metric] = [
-            {"labels": row["metric"],
-             "values": [[ts, value] for ts, value in row["values"] if start <= ts <= end]}
-            for row in response["data"]["result"]
-        ]
+    names = "|".join(metrics)
+    expression = f'{{job="vllm",__name__=~"{names}"}}[{duration}s]'
+    query = urlencode({"query": expression, "time": end})
+    response = json.loads(url(port, f"/api/v1/query?{query}", timeout=2))
+    if response["status"] != "success":
+        raise RunError("Prometheus range query failed")
+    result = {metric: [] for metric in metrics}
+    for row in response["data"]["result"]:
+        labels = row["metric"]
+        result[labels["__name__"]].append({
+            "labels": labels,
+            "values": [[ts, value] for ts, value in row["values"] if start <= ts <= end],
+        })
     return result
 
 
@@ -270,13 +279,34 @@ def fetch_model(root):
     from huggingface_hub import snapshot_download
 
     revision = STUDY["revision"]
-    snapshot = Path(snapshot_download(
-        repo_id=STUDY["model"], revision=revision, token=False,
-        allow_patterns=["*.json", "*.safetensors", "*.txt", "*.jinja", "*.model"],
-    ))
-    if (snapshot.name != revision or not (snapshot / "config.json").is_file()
-            or not (snapshot / "tokenizer.json").is_file() or not list(snapshot.glob("*.safetensors"))):
+    def download(local_only):
+        return Path(snapshot_download(
+            repo_id=STUDY["model"], revision=revision, token=False, local_files_only=local_only,
+            allow_patterns=["*.json", "*.safetensors", "*.txt", "*.jinja", "*.model"],
+        ))
+
+    def complete(snapshot):
+        if (snapshot.name != revision or not (snapshot / "config.json").is_file()
+                or not all((snapshot / file).is_file() for file in ("tokenizer.json", "tokenizer_config.json"))):
+            return False
+        index = snapshot / "model.safetensors.index.json"
+        if not index.is_file():
+            return (snapshot / "model.safetensors").is_file()
+        shards = set(read_json(index)["weight_map"].values())
+        return bool(shards) and all((snapshot / name).is_file() for name in shards)
+
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    try:
+        snapshot = download(local_only=True)
+        reused = complete(snapshot)
+    except LocalEntryNotFoundError:
+        reused = False
+    if not reused:
+        snapshot = download(local_only=False)
+    if not complete(snapshot):
         raise RunError("missing pinned model/tokenizer files")
+    print("Used complete local model snapshot" if reused else "Verified downloaded model snapshot")
     inventory = {str(path.relative_to(snapshot)): file_digest(path)
                  for path in sorted(snapshot.rglob("*")) if path.is_file()}
     write_json(root / "snapshot.json", {"path": str(snapshot), "model": STUDY["model"],

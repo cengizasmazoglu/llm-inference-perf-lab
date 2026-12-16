@@ -16,4 +16,3 @@ if ! command -v prometheus >/dev/null || ! command -v promtool >/dev/null; then
 fi
 export PATH="$PATH:$PROM_INSTALL_DIR"
 prometheus --version | head -n 1
-vllm --version
