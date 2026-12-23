@@ -8,7 +8,7 @@ import tarfile
 
 from .design import STUDY, SEEDS, Cell
 from .pressure import assessment
-from .measurement import cost, dispatch, queue_assessment, score
+from .measurement import cost, dispatch, native_dispatch, native_workload, queue_assessment, score
 from .run import qualifies
 from .runtime import METRICS, read_json, samples, write_json
 
@@ -40,9 +40,14 @@ def point_rows(root, session):
         row["metrics"] = {}
         saved = directory / "result.json"
         row["recorded_summary"] = saved.is_file()
+        record = {}
         if saved.is_file():
-            record = read_json(saved)
-            row["error"] = record.get("error")
+            try:
+                record = read_json(saved)
+                row["error"] = record.get("error")
+            except (OSError, ValueError, TypeError) as error:
+                row["recorded_summary"] = False
+                row["error"] = str(error)
         if not (directory / "benchmark.json").is_file():
             yield row
             continue
@@ -51,6 +56,44 @@ def point_rows(root, session):
             row["metrics"] = score(raw, row["count"], row["hourly_rate"])
         except (OSError, KeyError, ValueError, TypeError):
             row["error"] = "malformed or incomplete detailed benchmark data"
+            yield row
+            continue
+        if session.get("benchmark_client") == "native_vllm_cli":
+            # Native results remain useful even when optional monitoring failed.
+            row["measurement_valid"] = row["metrics"]["evidence_valid"]
+            row["dispatch"] = {"passed": None}
+            row["effective_config_present"] = (launch / "effective.json").is_file()
+            expected = native_workload(row["count"], row["rate"], row["seed"])
+            workload = directory / "native-workload.json"
+            try:
+                if read_json(workload) != expected:
+                    row["measurement_valid"] = False
+                    row["error"] = "native benchmark protocol differs from planned workload"
+                else:
+                    row["fingerprints"] = {"native_protocol_sha256": expected["native_protocol_sha256"]}
+                row["dispatch"] = native_dispatch(raw, read_json(directory / "timing.json"),
+                                                  row["count"], row["rate"])
+                if row["dispatch"]["passed"] is False:
+                    row["measurement_valid"] = False
+            except (OSError, KeyError, ValueError, TypeError) as error:
+                row["observability_error"] = str(error)
+                row["dispatch"] = {"passed": None}
+            first = row["dispatch"].get("first_send_epoch")
+            last = row["dispatch"].get("last_send_epoch")
+            try:
+                telemetry = read_json(directory / "prometheus.json")
+                if first is not None and saved.is_file() and record.get("scrapes_valid"):
+                    row["queue"] = queue_assessment(
+                        samples(telemetry.get("vllm:num_requests_waiting", [])), first, last,
+                        short=row["phase"] in ("screen", "profile"),
+                    )
+                    row["observability"] = telemetry_summary(telemetry, first, last)
+                    if row["phase"] == "screen":
+                        effective = read_json(launch / "effective.json")
+                        cap = effective["scheduler"]["max_num_seqs"]
+                        row["expansion_pressure"] = assessment(telemetry, first, last, cap)
+            except (OSError, KeyError, ValueError, TypeError) as error:
+                row["telemetry_error"] = str(error)
             yield row
             continue
         schedule = directory / "schedule.json"
@@ -93,7 +136,7 @@ def point_rows(root, session):
 
 def telemetry_summary(telemetry, first, last):
     def window(metric):
-        return [value for timestamp, value in samples(telemetry[metric]) if first <= timestamp <= last]
+        return [value for timestamp, value in samples(telemetry.get(metric, [])) if first <= timestamp <= last]
 
     def delta(metric):
         values = window(metric)
@@ -130,7 +173,7 @@ def match_workloads(rows):
                               "points": [[row["gpu"], row["config"], row["phase"]] for row in group]})
             for row in group:
                 row["measurement_valid"] = False
-                row["error"] = "matched prompt or normalized arrival schedule differs"
+                row["error"] = "matched workload evidence differs"
     return conflicts
 
 
@@ -154,7 +197,10 @@ def aggregate(rows, plans):
         hourly = points[0]["hourly_rate"] if points else None
         attained = [row["metrics"]["joint_attainment"] for row in valid]
         status = ("confirmed" if confirmed else "valid_negative"
-                  if any(not qualifies(row) for row in valid) else "insufficient_valid_repetitions")
+                  if any(row.get("dispatch", {}).get("passed", True) is True
+                         and (row["metrics"]["joint_attainment"] < STUDY["attainment"]
+                              or row["queue"]["growth"] is True) for row in valid)
+                  else "insufficient_valid_repetitions")
         summary.append({
             "gpu": gpu, "phase": phase, "config": config, "rate": rate, "status": status,
             "seeds": seeds, "valid_repetitions": len(valid), "expected_repetitions": len(SEEDS),
@@ -212,10 +258,13 @@ def stack_matches(sessions, roots):
     if not all(path.is_file() for path in runtimes):
         return False
     runtime_a, runtime_h = map(read_json, runtimes)
-    if any(runtime_a[key] != runtime_h[key] for key in (
-        "python", "cuda", "packages", "bench_source_sha256",
-    )):
-        return False
+    for key in ("python", "cuda", "bench_source_sha256"):
+        if runtime_a.get(key) is not None and runtime_h.get(key) is not None and runtime_a[key] != runtime_h[key]:
+            return False
+    for name, value in runtime_a.get("packages", {}).items():
+        other = runtime_h.get("packages", {}).get(name)
+        if value is not None and other is not None and value != other:
+            return False
     snapshots = [root / "snapshot.json" for root in roots]
     if not all(path.is_file() for path in snapshots):
         return False
@@ -316,10 +365,14 @@ def analyze(roots, output, receipts=(), make_figures=True):
     for row in rows:
         if not row["measurement_valid"]:
             row["measurement_status"] = "invalid_measurement"
+        elif row.get("dispatch", {}).get("passed", True) is None:
+            row["measurement_status"] = "unobservable"
         elif row["metrics"]["joint_attainment"] < STUDY["attainment"]:
             row["measurement_status"] = "valid_slo_failure"
         elif row["queue"]["growth"]:
             row["measurement_status"] = "valid_backlog_growth"
+        elif not qualifies(row):
+            row["measurement_status"] = "unobservable"
         else:
             row["measurement_status"] = "pass"
     summary = aggregate(rows, plans)

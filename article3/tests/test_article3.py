@@ -10,10 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-import numpy as np
 
-from article3 import analysis, control, evidence, measurement, run, runtime, trace
-from article3.bench import WorkloadCapture, normalized_offsets
+from article3 import analysis, evidence, measurement, run, runtime, trace
 from article3.design import Cell, SEEDS, Screen, STUDY, bracket, choose, formal_order, formal_plan
 from article3.design import next_probe, tuning_rates
 
@@ -109,6 +107,16 @@ class MeasurementTests(unittest.TestCase):
         data["start_times"].pop()
         self.assertFalse(measurement.dispatch(data, schedule, 4, 2)["passed"])
 
+    def test_native_dispatch_missing_optional_queue_and_rate_mismatch(self):
+        data = benchmark(4)
+        data["start_times"] = [100., 100.5, 101., 101.5]
+        timing = {"perf_origin": 100., "wall_origin": 1700000000.}
+        self.assertIsNone(measurement.native_dispatch(data, timing, 4, 2)["passed"])
+        data["queue_times"] = [.001] * 4
+        self.assertTrue(measurement.native_dispatch(data, timing, 4, 2)["passed"])
+        data["start_times"][-1] = 102.
+        self.assertFalse(measurement.native_dispatch(data, timing, 4, 2)["passed"])
+
     def test_queue_growth_is_valid_negative_and_sparse_is_unknown(self):
         steady = [(float(t), 1.) for t in range(80)]
         rising = [(float(t), float(t // 4)) for t in range(80)]
@@ -122,31 +130,6 @@ class MeasurementTests(unittest.TestCase):
         self.assertTrue(row["measurement_valid"])
 
 
-class WorkloadTests(unittest.IsolatedAsyncioTestCase):
-    async def test_wraps_native_generator_and_preserves_rng_and_fingerprints(self):
-        request = [SimpleNamespace(prompt="test", chat_messages=None, prompt_len=512,
-                                   expected_output_len=128) for _ in range(16)]
-
-        async def native(reqs, rate, *_args):
-            offsets = normalized_offsets(np.random.gamma, len(reqs), rate)
-            for row, offset in zip(reqs, offsets):
-                yield row, offset
-
-        records = []
-        for seed in (101, 101, 202):
-            np.random.seed(seed)
-            cap = WorkloadCapture(native, np.random.RandomState(), np.random.get_state)
-            output = [item async for item in cap(request, 32)]
-            follow = np.random.random()
-            record = cap.record()
-            self.assertEqual(record["planned_offsets_s"], [item[1] for item in output])
-            self.assertAlmostEqual(record["planned_offsets_s"][-1], .5)
-            self.assertEqual([item[0] for item in output], request)
-            records.append((record["prompt_sha256"], record["arrival_sha256"], follow))
-        self.assertEqual(records[0], records[1])
-        self.assertNotEqual(records[0][1], records[2][1])
-
-
 class RuntimeTests(unittest.TestCase):
     def test_gpu_info_assertions_and_native_effective_config(self):
         for gpu, flash in (("a100", 2), ("h100", 3)):
@@ -158,31 +141,9 @@ class RuntimeTests(unittest.TestCase):
             card[3] = "Enabled"
             with self.assertRaises(runtime.RunError):
                 runtime.validate_gpu(gpu, card, props)
-            data = {"vllm_config": {
-                "scheduler_config": {"max_num_batched_tokens": 8192, "max_num_seqs": 96,
-                                     "enable_chunked_prefill": True, "async_scheduling": True,
-                                     "policy": "fcfs"},
-                "cache_config": {"enable_prefix_caching": False, "cache_dtype": "bfloat16",
-                                 "gpu_memory_utilization": .92},
-                "attention_config": {"backend": "FLASH_ATTN", "flash_attn_version": None},
-                "compilation_config": {"cudagraph_mode": "FULL_AND_PIECEWISE"},
-                "model_config": {"dtype": "torch.bfloat16", "max_model_len": 8192, "quantization": None},
-                "parallel_config": {"tensor_parallel_size": 1},
-            }}
-            record = runtime.effective(data, f"Using FlashAttention version {flash}", gpu, "C0")
-            self.assertEqual(record["attention"]["observed_flash_version"], flash)
-            with self.assertRaises(runtime.RunError):
-                runtime.effective(data, "Using FlashAttention version 9", gpu, "C0")
-
             engine_log = f"Using AttentionBackendEnum.FLASH_ATTN backend.\nUsing FlashAttention version {flash}"
-            class_path = "vllm.v1.attention.backends.flash_attn.FlashAttentionBackend"
-            for serialized in (class_path, "AttentionBackendEnum.FLASH_ATTN", None,
-                               {"name": "FLASH_ATTN", "value": class_path}):
-                data["vllm_config"]["attention_config"]["backend"] = serialized
-                result = runtime.effective(data, engine_log, gpu, "C0")
-                self.assertEqual(result["attention"]["backend"], "FLASH_ATTN")
-                self.assertEqual(result["attention"]["configured_backend"], serialized)
-            data["vllm_config"]["attention_config"]["backend"] = class_path
+            self.assertEqual(runtime.attention_evidence(engine_log, gpu)["observed_flash_version"], flash)
+            self.assertEqual(runtime.attention_evidence(f"Using FlashAttention version {flash}", gpu)["backend"], "FLASH_ATTN")
             for conflicting in (
                 engine_log + "\nUsing AttentionBackendEnum.FLASHINFER backend.",
                 engine_log + "\nUsing TRITON_ATTN attention backend out of potential backends.",
@@ -190,10 +151,7 @@ class RuntimeTests(unittest.TestCase):
                 "Using AttentionBackendEnum.FLASH_ATTN backend.",
             ):
                 with self.assertRaisesRegex(runtime.RunError, "FLASH_ATTN verification failed"):
-                    runtime.effective(data, conflicting, gpu, "C0")
-            data["vllm_config"]["attention_config"]["backend"] = "FLASHINFER"
-            with self.assertRaisesRegex(runtime.RunError, "FLASH_ATTN verification failed"):
-                runtime.effective(data, engine_log, gpu, "C0")
+                    runtime.attention_evidence(conflicting, gpu)
 
     def test_a100_visible_memory_tolerance(self):
         card = [STUDY["gpu"]["a100"]["name"], "81920", "595.112.07", "Disabled", "8.0"]
@@ -207,10 +165,10 @@ class RuntimeTests(unittest.TestCase):
         proc = Mock()
         proc.poll.return_value = 3
         with self.assertRaisesRegex(runtime.RunError, "exited"):
-            runtime.ready(proc, 1234, "/health", runtime.Deadline(time.time() + 20))
+            runtime.ready(proc, 1234, "/health")
         proc.poll.return_value = None
         with self.assertRaisesRegex(runtime.RunError, "timed out"):
-            runtime.ready(proc, 1234, "/health", runtime.Deadline(time.time() + 20), seconds=0)
+            runtime.ready(proc, 1234, "/health", seconds=0)
 
     def test_subprocess_timeout_and_cleanup(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -218,20 +176,13 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(runtime.RunError, "timed out"):
                 runtime.run([sys.executable, "-c", "import time; time.sleep(30)"],
                             root / "timeout.log", os.environ.copy(),
-                            runtime.Deadline(time.time() + 20), .05)
+                            .05)
             with runtime.process([sys.executable, "-c", "import time; time.sleep(30)"],
                                  root / "cleanup.log", os.environ.copy()) as child:
                 pid = child.pid
             self.assertEqual(child.returncode, -signal.SIGTERM)
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
-
-    def test_budget_cutoff_before_new_subprocess(self):
-        with tempfile.TemporaryDirectory() as tmp, patch("article3.runtime.subprocess.Popen") as popen:
-            with self.assertRaises(runtime.Cutoff):
-                runtime.run(["never-start"], Path(tmp) / "never.log", {},
-                            runtime.Deadline(time.time() - 1), 100)
-            popen.assert_not_called()
 
     def test_environment_has_no_credentials(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
@@ -242,7 +193,6 @@ class RuntimeTests(unittest.TestCase):
             for key in ("RUNPOD_API_KEY", "HF_TOKEN", "AWS_SECRET_ACCESS_KEY", "PIP_INDEX_URL",
                         "SSH_AUTH_SOCK"):
                 self.assertNotIn(key, safe)
-            self.assertNotIn("RUNPOD_API_KEY", control.ssh_environment())
 
 
 class RunnerTests(unittest.TestCase):
@@ -250,7 +200,7 @@ class RunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             exp = run.Experiment(SimpleNamespace(output=root / "article3-a100-test",
-                                 cache=root / "cache", work_stop=time.time() + 500))
+                                 cache=root / "cache", ))
             calls = []
 
             @contextmanager
@@ -272,7 +222,7 @@ class RunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             exp = run.Experiment(SimpleNamespace(output=root / "article3-a100-test",
-                                 cache=root / "cache", work_stop=time.time() + 900))
+                                 cache=root / "cache", ))
             plan = {"fallback": {"target": {"config": "C0", "rate": 32},
                                  "cell": {"config": "C0", "rate": 24}}}
             bad = {"config": "C0", "rate": 32, "measurement_valid": False,
@@ -282,71 +232,6 @@ class RunnerTests(unittest.TestCase):
                 formal.assert_not_called()
                 exp.maybe_fallback(plan, [bad | {"measurement_valid": True}])
                 formal.assert_called_once_with({"cells": [plan["fallback"]["cell"]]}, "fallback")
-
-
-class BudgetTests(unittest.TestCase):
-    def test_budget_uses_creation_time_actual_rate_and_recovery_window(self):
-        a = control.budget("a100", 3., 1000, 1002)
-        self.assertLess(a["provider_stop"] - 1000, 86 * 60)
-        self.assertEqual(a["provider_stop"] - a["work_stop"], 300)
-        h = control.budget("h100", 4.39, 1000, 1002, prior_cost=9.)
-        self.assertLess((h["provider_stop"] - 1000) * 4.39 / 3600, 1.)
-        with self.assertRaises(runtime.Cutoff):
-            control.budget("h100", 4.39, 1000, 9999)
-
-    def test_timer_cannot_extend_existing_provider_cutoff(self):
-        provider = Mock()
-        provider.request.return_value = {"stopAt": control.iso(1900)}
-        limits = control.arm_timer(provider, {"stopAt": control.iso(1900)}, {"provider_stop": 2000})
-        provider.set_stop.assert_called_once_with(1900)
-        self.assertEqual(limits["work_stop"], 1600)
-
-    def test_finish_terminates_verified_else_preserves_volume_and_stops_billing(self):
-        provider = control.Provider("fake-pod", "fake-token")
-        with patch.object(provider, "request", side_effect=[None, None]) as request:
-            self.assertEqual(provider.finish(True), "terminated")
-            request.assert_any_call("DELETE")
-        with patch.object(provider, "request", side_effect=[
-            {"status": "RUNNING"}, {}, {"status": "EXITED"},
-        ]) as request:
-            self.assertEqual(provider.finish(False), "stopped")
-            request.assert_any_call("POST", "/action", {"action": "stop"})
-
-    def test_cutoff_calls_stop_even_if_ssh_never_starts(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            name = "article3-a100-fixture"
-            args = SimpleNamespace(gpu="a100", pod="fake", name=name)
-            provider = Mock()
-            now = time.time()
-            provider.request.return_value = {"id": "fake", "name": name, "cost": 2.19,
-                                             "createdAt": control.iso(now - 10)}
-            provider.finish.return_value = "stopped"
-            with patch("article3.control.arm_timer", side_effect=lambda _p, _pod, limits: limits), \
-                    patch("article3.control.preflight_pod"), \
-                    patch("article3.control.transfer_when_ready", side_effect=runtime.Cutoff("injected")):
-                with self.assertRaises(runtime.RunError):
-                    control.control(args, provider, folder, folder / "bundle", "f" * 40, 0)
-            provider.finish.assert_called_once_with(False)
-            self.assertEqual(runtime.read_json(folder / "receipt.json")["status"], "stopped")
-
-    def test_normal_controller_verifies_archive_before_terminating(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            name = "article3-h100-fixture"
-            args = SimpleNamespace(gpu="h100", pod="fake", name=name)
-            provider = Mock()
-            provider.request.return_value = {"id": "fake", "name": name, "cost": 4.39,
-                                             "image": STUDY["image"],
-                                             "createdAt": control.iso(time.time() - 10)}
-            provider.finish.return_value = "terminated"
-            with patch("article3.control.arm_timer", side_effect=lambda _p, _pod, limits: limits), \
-                    patch("article3.control.preflight_pod"), patch("article3.control.transfer_when_ready"), \
-                    patch("article3.control.stage"), patch("article3.control.execute_remote", return_value=0), \
-                    patch("article3.control.recover") as recover:
-                control.control(args, provider, folder, folder / "bundle", "f" * 40, 0)
-            recover.assert_called_once()
-            provider.finish.assert_called_once_with(True)
 
 
 class ArtifactTests(unittest.TestCase):

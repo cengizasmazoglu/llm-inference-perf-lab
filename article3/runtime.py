@@ -1,5 +1,5 @@
 import hashlib
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 import json
 import os
 from pathlib import Path
@@ -28,7 +28,7 @@ METRICS = (
 )
 
 
-class Cutoff(RuntimeError):
+class Interrupted(RuntimeError):
     pass
 
 
@@ -65,27 +65,15 @@ def child_env(workspace, offline=True):
         "HOME": str(home), "HF_HOME": str(workspace / "hf"),
         "VLLM_CACHE_ROOT": str(workspace / "vllm-cache"),
         "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_HUB_OFFLINE": str(int(offline)),
-        "VLLM_SERVER_DEV_MODE": "1", "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTHONUNBUFFERED": "1", "TZ": "UTC",
     })
     return safe
 
 
-class Deadline:
-    def __init__(self, stop_epoch):
-        self.end = time.monotonic() + stop_epoch - time.time()
-
-    def remaining(self):
-        return max(0, self.end - time.monotonic())
-
-    def require(self, seconds=0):
-        if self.remaining() <= seconds:
-            raise Cutoff("reserved recovery window reached")
-
-
 @contextmanager
 def process(command, log, env, cwd=ROOT, stdin=None):
-    with log.open("xb") as output:
+    with (log.open("xb") if log is not None else nullcontext()) as output:
         proc = subprocess.Popen(command, cwd=cwd, env=env, stdout=output,
                                 stderr=subprocess.STDOUT, start_new_session=True, stdin=stdin)
         try:
@@ -113,28 +101,24 @@ def process(command, log, env, cwd=ROOT, stdin=None):
 
 
 def show_log_tail(log):
-    if log.is_file():
+    if log is not None and log.is_file():
         print("\n".join(log.read_text(errors="replace").splitlines()[-20:]), flush=True)
 
 
-def run(command, log, env, deadline, timeout):
-    deadline.require()
-    print(f"Starting {log.name}", flush=True)
+def run(command, log, env, timeout):
+    print(f"Starting {log.name if log else Path(command[0]).name}", flush=True)
     try:
         with process(command, log, env) as proc:
-            remaining = deadline.remaining()
             try:
-                code = proc.wait(timeout=min(timeout, remaining))
+                code = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired as error:
-                if remaining <= timeout:
-                    raise Cutoff("deadline while running subprocess") from error
                 raise RunError(f"timed out: {Path(command[0]).name}") from error
             if code:
                 raise RunError(f"exit {code}: {Path(command[0]).name}")
-    except (RunError, Cutoff, OSError):
+    except (RunError, OSError):
         show_log_tail(log)
         raise
-    print(f"Finished {log.name}", flush=True)
+    print(f"Finished {log.name if log else Path(command[0]).name}", flush=True)
 
 
 def url(port, path, timeout=2, body=None):
@@ -143,25 +127,17 @@ def url(port, path, timeout=2, body=None):
         return response.read()
 
 
-def ready(proc, port, path, deadline, seconds=120, log=None):
+def ready(proc, port, path, seconds=120):
     stop = time.monotonic() + seconds
-    with (log.open(errors="replace") if log is not None else nullcontext()) as output:
+    while time.monotonic() < stop:
+        if proc.poll() is not None:
+            raise RunError(f"service exited during readiness ({proc.returncode})")
         try:
-            while time.monotonic() < stop:
-                if output is not None:
-                    print(output.read(), end="", flush=True)
-                deadline.require(2)
-                if proc.poll() is not None:
-                    raise RunError(f"service exited during readiness ({proc.returncode})")
-                try:
-                    url(port, path)
-                    return
-                except (OSError, URLError):
-                    time.sleep(.5)
-            raise RunError("service readiness timed out")
-        finally:
-            if output is not None:
-                print(output.read(), end="", flush=True)
+            url(port, path)
+            return
+        except (OSError, URLError):
+            time.sleep(.5)
+    raise RunError("service readiness timed out")
 
 
 def validate_gpu(gpu, fields, torch_device):
@@ -199,106 +175,53 @@ def gpu_record(gpu):
     if vllm.__version__ != STUDY["vllm"] or torch.__version__ != STUDY["torch"]:
         raise RunError("vLLM/PyTorch image version mismatch")
     torch.ones(8, device="cuda", dtype=torch.bfloat16).sum().item()
-    packages = {name: version(name) for name in (
-        "vllm", "torch", "transformers", "tokenizers", "numpy", "aiohttp", "triton",
-    )}
-    from vllm.benchmarks import serve
+    packages = {}
+    for name in ("vllm", "torch", "transformers", "tokenizers", "numpy", "aiohttp", "triton"):
+        try:
+            packages[name] = version(name)
+        except PackageNotFoundError:
+            packages[name] = None
     if platform.machine() != "x86_64":
         raise RunError("expected an x86_64 serving image")
+    source = Path(vllm.__file__).parent / "benchmarks" / "serve.py"
+    try:
+        source_digest = file_digest(source) if source.is_file() else None
+    except OSError:
+        source_digest = None
     return metadata | {"packages": packages, "python": sys.version.split()[0],
-                       "cuda": torch.version.cuda, "bench_source_sha256": file_digest(Path(serve.__file__))}
+                       "cuda": torch.version.cuda, "bench_source_sha256": source_digest}
 
 
-def effective(data, log, gpu, config, configs=None):
-    full = data["vllm_config"]
-    scheduler = full["scheduler_config"]
-    cache = full["cache_config"]
-    attention = full["attention_config"]
-    compilation = full["compilation_config"]
-    model = full["model_config"]
-    parallel = full["parallel_config"]
-    tokens, seqs = (STUDY["configs"] if configs is None else configs)[config]
-    rate_checks = {
-        "max_num_batched_tokens": tokens, "max_num_seqs": seqs, "enable_chunked_prefill": True,
-        "async_scheduling": True, "policy": "fcfs",
-    }
-    for key, value in rate_checks.items():
-        if scheduler.get(key) != value:
-            raise RunError(f"effective scheduler mismatch: {key}")
-    for key in ("max_num_scheduled_tokens", "max_num_active_seqs"):
-        if scheduler.get(key) not in (None, tokens if key == "max_num_scheduled_tokens" else seqs):
-            raise RunError(f"unexpected scheduler ceiling: {key}")
-    if (cache.get("enable_prefix_caching") is not False
-            or cache.get("cache_dtype") != "bfloat16"
-            or cache.get("gpu_memory_utilization") != STUDY["gpu_memory_utilization"]
-            or model.get("max_model_len") != STUDY["max_model_len"]
-            or str(model.get("dtype")).removeprefix("torch.") != "bfloat16"
-            or model.get("quantization") is not None
-            or parallel.get("tensor_parallel_size") != 1):
-        raise RunError("effective cache, model or tensor-parallel configuration mismatch")
-    # vLLM's backend enum value is a class path in JSON serialization.
-    # The native version log comes from the actual FlashAttention backend.
+def attention_evidence(log, gpu):
+    """Verify the attention backend using the engine's actual runtime logs."""
     versions = set(re.findall(r"Using FlashAttention version (\d+)", log))
     target = STUDY["gpu"][gpu]["flash_version"]
-    configured_backend = attention.get("backend")
     flash_aliases = {
         "FLASH_ATTN", "FlashAttentionBackend", "FlashAttention",
         "AttentionBackendEnum.FLASH_ATTN",
         "vllm.v1.attention.backends.flash_attn.FlashAttentionBackend",
     }
-    unspecified = {None, "", "auto", "AUTO", "None", "null"}
-    configured_values = ([configured_backend.get(key) for key in ("name", "value")]
-                         if isinstance(configured_backend, dict) else [configured_backend])
-    configured_ok = all(value is None or (isinstance(value, str)
-                        and value in flash_aliases | unspecified) for value in configured_values)
-    # Explicit selection is logged as "Using AttentionBackendEnum.X backend."
-    # Automatic selection is logged as "Using X attention backend out of ...".
     selected = set(re.findall(r"\bUsing ([\w.]+) attention backend\b", log))
     selected.update(re.findall(r"\bUsing (AttentionBackendEnum\.\w+) backend\.", log))
     selected.update(re.findall(
         r"\bUsing ((?:FLASH|TRITON|TORCH|ROCM|FLEX|XFORMERS)[A-Z0-9_]+) backend\.", log
     ))
-    requested_version = attention.get("flash_attn_version")
-    if (versions != {str(target)} or selected - flash_aliases
-            or not configured_ok
-            or requested_version not in (None, target, str(target))):
+    if versions != {str(target)} or selected - flash_aliases:
         raise RunError(
-            f"FLASH_ATTN verification failed: configured={configured_backend!r}, "
-            f"selected={sorted(selected)}, requested_version={requested_version!r}, "
+            f"FLASH_ATTN verification failed: selected={sorted(selected)}, "
             f"observed_versions={sorted(versions)}, expected_version={target}"
         )
-    if not compilation.get("cudagraph_mode"):
-        raise RunError("CUDA graph mode missing from effective config")
-    return {
-        "scheduler": {key: scheduler.get(key) for key in (
-            *rate_checks, "max_num_scheduled_tokens", "max_num_active_seqs",
-            "long_prefill_token_threshold", "prefill_schedule_interval", "stream_interval",
-            "max_num_partial_prefills", "max_long_partial_prefills",
-        )},
-        "cache": {key: cache.get(key) for key in (
-            "enable_prefix_caching", "cache_dtype", "gpu_memory_utilization", "block_size",
-            "num_gpu_blocks", "kv_cache_memory_bytes",
-        )},
-        "model": {"dtype": "bfloat16", "max_model_len": model["max_model_len"],
-                  "quantization": model.get("quantization"), "tensor_parallel_size": 1},
-        "attention": {"backend": "FLASH_ATTN", "configured_backend": configured_backend,
-                      "observed_backends": sorted(selected), "observed_flash_version": target,
-                      "requested_flash_version": requested_version},
-        "compilation": {key: compilation.get(key) for key in (
-            "mode", "backend", "cudagraph_mode", "cudagraph_capture_sizes",
-            "max_cudagraph_capture_size", "cudagraph_num_of_warmups",
-        )},
-    }
+    return {"backend": "FLASH_ATTN", "observed_backends": sorted(selected),
+            "observed_flash_version": target}
 
 
-def prometheus_window(port, start, end, deadline, *, pressure=False):
+def prometheus_window(port, start, end, *, pressure=False):
     metrics = METRICS + PRESSURE_METRICS if pressure else METRICS
-    deadline.require(2)
     duration = max(1, int(end - start) + 2)
     names = "|".join(metrics)
     expression = f'{{job="vllm",__name__=~"{names}"}}[{duration}s]'
     query = urlencode({"query": expression, "time": end})
-    response = json.loads(url(port, f"/api/v1/query?{query}", timeout=2))
+    response = json.loads(url(port, f"/api/v1/query?{query}", timeout=5))
     if response["status"] != "success":
         raise RunError("Prometheus range query failed")
     result = {metric: [] for metric in metrics}

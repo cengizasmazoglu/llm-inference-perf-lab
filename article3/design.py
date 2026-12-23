@@ -21,13 +21,18 @@ class Screen:
     fingerprints: dict = field(default_factory=dict)
     pressure: dict = field(default_factory=dict)
     ttft_pressure: bool = False
+    dispatch_observed: bool = True
 
     @property
     def status(self):
-        if not self.valid or self.backlog_growth is None:
+        if not self.valid:
             return "invalid_measurement"
+        if not self.dispatch_observed:
+            return "unobservable"
         if self.attainment < STUDY["attainment"]:
             return "valid_slo_failure"
+        if self.backlog_growth is None:
+            return "unobservable"
         if self.backlog_growth:
             return "valid_backlog_growth"
         return "pass"
@@ -57,7 +62,7 @@ class Cell:
 
 
 def valid_points(rows):
-    return [row for row in rows if row.status != "invalid_measurement"]
+    return [row for row in rows if row.status not in ("invalid_measurement", "unobservable")]
 
 
 def bracket(rows, budget_limited=False):
@@ -77,6 +82,7 @@ def bracket(rows, budget_limited=False):
         "budget_limited": budget_limited, "width_rps": width,
         "needs_refinement": width is not None and width > tolerance,
         "invalid_rates": sorted({row.rate for row in rows if row.status == "invalid_measurement"}),
+        "unobservable_rates": sorted({row.rate for row in rows if row.status == "unobservable"}),
     }
 
 
@@ -114,8 +120,13 @@ def tuning_rates(rows):
     return observed[-2:] if passed is not None else observed[:2]
 
 
-def choose(rows):
+def choose(rows, *, provisional=False):
     passing = [row for row in rows if row.passes]
+    if provisional and not passing:
+        # A missing queue observation can still nominate a point for formal
+        # measurement. Capacity confirmation requires observable queue evidence.
+        passing = [row for row in rows if row.valid and row.backlog_growth is None
+                   and row.attainment >= STUDY["attainment"]]
     return max(passing, key=lambda row: (
         row.attainment >= STUDY["screen_preferred_attainment"], row.token_goodput,
         row.attainment, row.rate, -CANDIDATES.index(row.config),
@@ -135,7 +146,7 @@ def expansion_decision(candidate, rows):
     parent_rows = [row for row in rows if row.config == parent]
     rates = tuning_rates(parent_rows)
     decision = {"parent": parent, "rates": rates}
-    edge = [row for row in parent_rows if row.rate in rates and row.status != "invalid_measurement"]
+    edge = [row for row in parent_rows if row.rate in rates and row.status not in ("invalid_measurement", "unobservable")]
     stats = [row.pressure.get(key) for row in edge]
     if len(rates) < 2:
         return decision | {"status": "unobservable", "reason": "fewer_than_two_valid_parent_rates"}
@@ -159,8 +170,8 @@ def expansion_decision(candidate, rows):
 
 def formal_plan(rows, search=None):
     common_rows = [row for row in rows if row.config == "C0"]
-    base = choose(common_rows)
-    best = choose(rows)
+    base = choose(common_rows, provisional=True)
+    best = choose(rows, provisional=True)
     roles = {"common": Cell("C0", STUDY["common_rates"][0])}
     if base:
         roles["controlled"] = Cell(base.config, base.rate)

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from article3 import control, pressure, run, runtime
+from article3 import pressure, run, runtime
 from article3.design import Cell, SEEDS, STUDY, Screen, bracket, expansion_decision, formal_plan, next_probe
 
 
@@ -120,10 +120,9 @@ class ExpansionDesignTests(unittest.TestCase):
 
 
 class ExpansionRunnerTests(unittest.TestCase):
-    def rehearse(self, root, gpu, limit=10000):
+    def rehearse(self, root, gpu):
         exp = run.Experiment(SimpleNamespace(
             gpu=gpu, output=root / f"article3-{gpu}-test", cache=root / gpu,
-            work_stop=time.time() + limit,
         ))
         starts = []
         measurements = []
@@ -148,7 +147,7 @@ class ExpansionRunnerTests(unittest.TestCase):
                             "ttft_p95_ms": 450},
             }
 
-        with patch.object(exp, "server", side_effect=server), patch.object(exp, "point", side_effect=point):
+        with patch.object(exp, "start_prometheus"), patch.object(exp, "server", side_effect=server), patch.object(exp, "point", side_effect=point):
             exp.screening()
         return exp, starts, measurements
 
@@ -176,7 +175,7 @@ class ExpansionRunnerTests(unittest.TestCase):
             root = Path(tmp)
             exp = run.Experiment(SimpleNamespace(
                 gpu="a100", output=root / "article3-a100-test",
-                cache=root / "cache", work_stop=time.time() + 10000,
+                cache=root / "cache",
             ))
             with patch.object(exp, "server", side_effect=runtime.RunError("backend mismatch")) as server:
                 with self.assertRaisesRegex(runtime.RunError, "Initial C0 screening failed"):
@@ -190,35 +189,12 @@ class ExpansionRunnerTests(unittest.TestCase):
 
             invalid = {"measurement_valid": False, "queue": {"growth": None},
                        "metrics": {}, "error": "benchmark worker failed"}
-            with patch.object(exp, "server", side_effect=start) as server, \
+            with patch.object(exp, "start_prometheus"), patch.object(exp, "server", side_effect=start) as server, \
                     patch.object(exp, "point", return_value=invalid) as point:
                 with self.assertRaisesRegex(runtime.RunError, "initial C0 benchmark at 24 RPS"):
                     exp.screening()
                 server.assert_called_once_with("screen-C0", "C0")
                 point.assert_called_once()
-
-    def test_budget_limited_search_keeps_completed_points(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            exp, _, _ = self.rehearse(Path(tmp), "a100", limit=900)
-            self.assertTrue(exp.rows)
-            self.assertTrue(exp.search["budget_limited"])
-            self.assertFalse(formal_plan(exp.rows, exp.search)["tuning_complete"])
-
-
-class ControlAndTelemetryTests(unittest.TestCase):
-    def test_manual_plan_uses_prior_spend_and_never_calls_provider(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            (folder / "article3.bundle").touch()
-            start = int(time.time())
-            args = SimpleNamespace(gpu="h100", name="article3-h100-test", campaign=folder,
-                                   rental_start=start, hourly_rate=4.39, prior_cost=4.80)
-            with patch.object(control, "make_bundle", return_value="a" * 40), \
-                    patch.object(control, "Provider", side_effect=AssertionError("no provider calls")):
-                control.manual_environment(args)
-            env = dict(line.split("=", 1) for line in (folder / "session.env").read_text().splitlines())
-            self.assertEqual(int(env["STOP_BY"]) - int(env["WORK_STOP"]), 300)
-            self.assertLess((int(env["STOP_BY"]) - start) * 4.39 / 3600 + 4.8, 10)
 
     def test_prometheus_selects_metrics_once_and_preserves_bucket_labels(self):
         payload = json.dumps({"status": "success", "data": {"result": [
@@ -226,64 +202,10 @@ class ControlAndTelemetryTests(unittest.TestCase):
             {"metric": {"__name__": "up"}, "values": [[1, "1"], [2, "1"]]},
         ]}}).encode()
         with patch.object(runtime, "url", return_value=payload) as get:
-            result = runtime.prometheus_window(19090, 1, 2, runtime.Deadline(time.time() + 10), pressure=True)
+            result = runtime.prometheus_window(19090, 1, 2, pressure=True)
         get.assert_called_once()
         self.assertEqual(result[pressure.BUCKETS][0]["labels"]["le"], "7372.0")
         self.assertEqual(result[pressure.BUCKETS][0]["values"], [[1, "3"]])
-
-
-class ClientWorkerTests(unittest.TestCase):
-    def test_reuses_process_and_reseeds_matched_workloads(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pkg = root / "vllm"
-            for package in (pkg, pkg / "benchmarks", pkg / "utils"):
-                package.mkdir()
-                (package / "__init__.py").touch()
-            (pkg / "utils" / "argparse_utils.py").write_text("""
-from argparse import ArgumentParser
-class FlexibleArgumentParser(ArgumentParser):
-    def parse_args(self, args):
-        return self.parse_known_args(args)[0]
-""")
-            (pkg / "benchmarks" / "serve.py").write_text("""
-import asyncio
-import json
-import os
-from pathlib import Path
-from types import SimpleNamespace
-import numpy as np
-def add_cli_args(parser):
-    for name in ("num-prompts", "request-rate", "seed"):
-        parser.add_argument("--" + name, type=int)
-    parser.add_argument("--result-dir", type=Path)
-async def get_request(requests, rate, *_):
-    for request in requests:
-        np.random.random()
-        yield request
-def main(args):
-    np.random.seed(args.seed)
-    prompts = [SimpleNamespace(prompt=str(np.random.randint(10000)), chat_messages=None,
-                              prompt_len=512, expected_output_len=128) for _ in range(args.num_prompts)]
-    async def submit():
-        return [request async for request in get_request(prompts, args.request_rate)]
-    asyncio.run(submit())
-    (args.result_dir / "benchmark.json").write_text(json.dumps({"pid": os.getpid()}))
-""")
-            exp = run.Experiment(SimpleNamespace(output=root / "article3-a100-test",
-                                 cache=root / "cache", work_stop=time.time() + 90))
-            exp.env["PYTHONPATH"] = str(root)
-            exp.snapshot = str(root / "unused")
-            pids, hashes = [], []
-            with exp.client_context:
-                for index, seed in enumerate((101, 202, 101)):
-                    folder = exp.root / f"trial{index}"
-                    folder.mkdir()
-                    pids.append(exp.bench(folder, 4, 20, seed)["pid"])
-                    hashes.append(runtime.read_json(folder / "schedule.json")["prompt_sha256"])
-            self.assertEqual(len(set(pids)), 1)
-            self.assertEqual(hashes[0], hashes[2])
-            self.assertNotEqual(hashes[0], hashes[1])
 
 
 if __name__ == "__main__":

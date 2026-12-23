@@ -76,6 +76,9 @@ if [[ "$PROFILER" == "cuda" ]]; then
   CMD+=(--profiler-config.profiler cuda)
 fi
 
+# Optional explicit flags for experiments using this launcher.
+CMD+=("$@")
+
 cat > "$RUN_DIR/server-config.txt" <<EOF
 model=$MODEL
 model_revision=$MODEL_REVISION

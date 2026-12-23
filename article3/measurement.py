@@ -1,3 +1,5 @@
+import hashlib
+import json
 import math
 from collections import Counter
 from statistics import median
@@ -115,6 +117,51 @@ def dispatch(result, schedule, expected, rate):
         "last_send_epoch": schedule["wall_origin"] + realized,
     }
 
+
+
+def native_workload(count, rate, seed):
+    """Fingerprint the pinned native CLI inputs; it does not export raw prompts."""
+    protocol = {
+        "model": STUDY["model"], "revision": STUDY["revision"], "vllm": STUDY["vllm"],
+        "dataset": "random", "backend": "openai-chat", "seed": seed,
+        "num_prompts": count, "request_rate": rate, "burstiness": 1.0,
+        "input_len": STUDY["input_tokens"], "output_len": STUDY["output_tokens"],
+        "random_range_ratio": 0.0, "temperature": 0, "ignore_eos": True,
+        "num_warmups": 0, "max_concurrency": None,
+    }
+    digest = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()
+    return {"protocol": protocol, "native_protocol_sha256": digest}
+
+
+def native_dispatch(result, timing, expected, rate):
+    """Use the native client's observed send times, on the host monotonic clock."""
+    starts = result.get("start_times") or []
+    queues = result.get("queue_times") or []
+    if not isinstance(starts, list) or len(starts) != expected or any(
+            not isinstance(ts, (int, float)) or not math.isfinite(ts) or ts <= 0 for ts in starts):
+        return {"passed": None, "reason": "native request timestamps unavailable"}
+    first, last = min(starts), max(starts)
+    span = last - first
+    nominal = (expected - 1) / rate
+    if span <= 0 or nominal <= 0:
+        return {"passed": False, "reason": "invalid native send interval"}
+    epoch_offset = timing["wall_origin"] - timing["perf_origin"]
+    latencies = result.get("latencies", [])
+    completion = max((start + latency for start, latency in zip(starts, latencies)
+                      if math.isfinite(latency) and latency >= 0), default=last)
+    queue_p99 = percentile(queues, .99) if isinstance(queues, list) and len(queues) == expected and all(
+        isinstance(value, (int, float)) and math.isfinite(value) and value >= 0 for value in queues) else None
+    duration_error = abs(span - nominal) / nominal
+    passed = (False if duration_error > .02 or (queue_p99 is not None and queue_p99 > .010)
+              else None if queue_p99 is None else True)
+    return {
+        "passed": passed, "nominal_send_s": nominal, "realized_send_s": span,
+        "realized_rps": (expected - 1) / span, "duration_relative_error": duration_error,
+        "client_queue_p99_ms": queue_p99 * 1000 if queue_p99 is not None else None,
+        "first_send_epoch": epoch_offset + first, "last_send_epoch": epoch_offset + last,
+        "completion_epoch": epoch_offset + max(last, completion),
+        "schedule_verification": "realized_native_rate",
+    }
 
 def queue_assessment(samples, first, last, *, short=False):
     """Detect persistent growth over three equal windows after the first 20%."""

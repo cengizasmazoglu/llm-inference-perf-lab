@@ -71,6 +71,9 @@ if [[ -n "$MAX_CONCURRENCY" ]]; then
   CMD+=(--max-concurrency "$MAX_CONCURRENCY")
 fi
 
+# Optional explicit flags for experiments using this launcher.
+CMD+=("$@")
+
 cat > "$RUN_DIR/benchmark-config.txt" <<EOF
 model=$MODEL
 benchmark_tokenizer=${BENCH_TOKENIZER:-default}
