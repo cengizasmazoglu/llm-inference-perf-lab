@@ -171,6 +171,32 @@ class ExpansionRunnerTests(unittest.TestCase):
                 self.assertEqual(plan["roles"]["tuned"]["config"], "C4")
                 self.assertEqual(plan["seeds"], list(SEEDS))
 
+    def test_initial_c0_failure_stops_before_alternatives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exp = run.Experiment(SimpleNamespace(
+                gpu="a100", output=root / "article3-a100-test",
+                cache=root / "cache", work_stop=time.time() + 10000,
+            ))
+            with patch.object(exp, "server", side_effect=runtime.RunError("backend mismatch")) as server:
+                with self.assertRaisesRegex(runtime.RunError, "Initial C0 screening failed"):
+                    exp.screening()
+                server.assert_called_once_with("screen-C0", "C0")
+
+            @contextmanager
+            def start(name, config):
+                self.assertEqual(config, "C0")
+                yield exp.root
+
+            invalid = {"measurement_valid": False, "queue": {"growth": None},
+                       "metrics": {}, "error": "benchmark worker failed"}
+            with patch.object(exp, "server", side_effect=start) as server, \
+                    patch.object(exp, "point", return_value=invalid) as point:
+                with self.assertRaisesRegex(runtime.RunError, "initial C0 benchmark at 24 RPS"):
+                    exp.screening()
+                server.assert_called_once_with("screen-C0", "C0")
+                point.assert_called_once()
+
     def test_budget_limited_search_keeps_completed_points(self):
         with tempfile.TemporaryDirectory() as tmp:
             exp, _, _ = self.rehearse(Path(tmp), "a100", limit=900)

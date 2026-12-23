@@ -16,7 +16,7 @@ from .evidence import package
 from .measurement import dispatch, queue_assessment, score
 from .pressure import assessment
 from .runtime import (ROOT, Deadline, Cutoff, RunError, child_env, effective, process,
-                      METRICS, prometheus_window, read_json, ready, run, samples, url, write_json)
+                      METRICS, prometheus_window, read_json, ready, run, samples, show_log_tail, url, write_json)
 
 SERVER = 8000
 PROM = 19090
@@ -58,9 +58,11 @@ class Experiment:
     @contextmanager
     def timed(self, phase):
         started = time.monotonic()
+        print(f"Starting {phase}", flush=True)
         try:
             yield
         finally:
+            print(f"Ended {phase} after {time.monotonic() - started:.1f}s", flush=True)
             self.timing[phase] = round(time.monotonic() - started, 3)
             write_json(self.root / "stage-timing.json", self.timing)
 
@@ -110,10 +112,13 @@ class Experiment:
         run([PYTHON, "-m", "article3.runtime", "fetch", str(self.root)],
             self.root / "download.log", self.env | {"HF_HUB_OFFLINE": "0"}, self.deadline, 600)
         self.snapshot = read_json(self.root / "snapshot.json")["path"]
+        print(f"Model snapshot: {self.snapshot}", flush=True)
+        print(f"Compilation cache: {self.env['VLLM_CACHE_ROOT']}", flush=True)
         self.start_benchmark_client()
 
     def bench(self, point, count, rate, seed, *, profile=False):
         self.deadline.require(count / rate + 25)
+        print(f"Benchmark {point.name}: {count} requests at {rate} RPS, seed {seed}", flush=True)
         arguments = [
             "--backend", "openai-chat",
             "--model", STUDY["model"], "--tokenizer", self.snapshot, "--host", "127.0.0.1",
@@ -149,7 +154,9 @@ class Experiment:
             if not read_json(status)["ok"]:
                 raise RunError("benchmark worker failed; see the point log")
             return read_json(point / "benchmark.json")
-        except (Cutoff, OSError, RunError, ValueError):
+        except (Cutoff, OSError, RunError, ValueError) as error:
+            print(f"Benchmark {point.name} failed: {error}", flush=True)
+            show_log_tail(point / "benchmark.log")
             # A timed-out event loop must never dispatch into a later point.
             self.client_context.close()
             self.client = None
@@ -200,14 +207,16 @@ class Experiment:
                 "--output", str(directory / "profile"), *command, "--profiler-config.profiler", "cuda",
             ]
         self.deadline.require(15)
+        print(f"Launching {name}: {tokens} batched tokens / {seqs} sequences", flush=True)
         write_json(directory / "server-command.json", command)
         log = directory / "server.log"
         with process(command, log, self.env) as proc:
             started = time.monotonic()
-            ready(proc, SERVER, "/health", self.deadline, seconds=150)
+            ready(proc, SERVER, "/health", self.deadline, seconds=150, log=log)
             config_record = effective(json.loads(url(SERVER, "/server_info?config_format=json")),
                                       log.read_text(errors="replace"), self.args.gpu, config, self.configs)
             write_json(directory / "effective.json", config_record)
+            print(f"{name} backend verified: {config_record['attention']}", flush=True)
             ready_at = time.monotonic()
             warmup = directory / "warmup"
             warmup.mkdir()
@@ -277,6 +286,13 @@ class Experiment:
             row["error"] = str(error)
         finally:
             write_json(directory / "result.json", row)
+            if not row["measurement_valid"]:
+                print(f"{phase} {cell.label} seed {seed}: invalid measurement; "
+                      f"{row.get('error') or 'check dispatch, queue and Prometheus evidence'}",
+                      flush=True)
+            else:
+                print(f"{phase} {cell.label} seed {seed}: "
+                      f"joint attainment {row['metrics']['joint_attainment']:.2%}", flush=True)
         return row
 
     def save_search(self):
@@ -361,6 +377,8 @@ class Experiment:
         with self.server("screen-C0", "C0") as launch:
             for rate in anchors:
                 self.screen("C0", rate, launch)
+                if self.rows[-1].status == "invalid_measurement":
+                    raise RunError(f"initial C0 benchmark at {rate} RPS was invalid")
             for _ in range(STUDY["screen_probes"]):
                 rate = next_probe(self.for_config("C0"))
                 if rate is None:
@@ -380,6 +398,7 @@ class Experiment:
             return launch
         except (RunError, OSError, ValueError, KeyError) as error:
             self.diagnostics.append({"stage": f"screen-{config}", "error": str(error)})
+            print(f"screen-{config} failed: {error}", flush=True)
             servers.close()
             return None
 
@@ -388,6 +407,7 @@ class Experiment:
             self.common_screening()
         except (RunError, OSError, ValueError, KeyError) as error:
             self.diagnostics.append({"stage": "screen-C0", "error": str(error)})
+            raise RunError(f"Initial C0 screening failed: {error}") from error
         rates = tuning_rates(self.for_config("C0"))
         if len(rates) < 2:
             rates = STUDY["common_rates"]
@@ -437,6 +457,7 @@ class Experiment:
                 except (RunError, OSError, ValueError, KeyError) as error:
                     self.search["rate_probes"]["tuned"]["status"] = "invalid_measurement"
                     self.diagnostics.append({"stage": "tuned-rate-probe", "error": str(error)})
+                    print(f"Tuned rate probe failed: {error}", flush=True)
         self.save_search()
 
     def formal(self, plan, phase="formal"):
@@ -453,6 +474,7 @@ class Experiment:
                             results.append(self.point(phase, cell, seed, launch, cell.prompts))
                 except (RunError, OSError, KeyError, ValueError) as error:
                     self.diagnostics.append({"launch": name, "error": str(error)})
+                    print(f"{name} failed: {error}", flush=True)
                     write_json(self.root / f"{name}-error.json", self.diagnostics[-1])
         return results
 
@@ -561,6 +583,7 @@ def main():
     except (RunError, OSError, KeyError, ValueError) as error:
         status, code = str(error), 1
     finally:
+        print(f"Campaign outcome: {status}", flush=True)
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
         session.client_context.close()

@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
@@ -112,18 +112,29 @@ def process(command, log, env, cwd=ROOT, stdin=None):
                 pass
 
 
+def show_log_tail(log):
+    if log.is_file():
+        print("\n".join(log.read_text(errors="replace").splitlines()[-20:]), flush=True)
+
+
 def run(command, log, env, deadline, timeout):
     deadline.require()
-    with process(command, log, env) as proc:
-        remaining = deadline.remaining()
-        try:
-            code = proc.wait(timeout=min(timeout, remaining))
-        except subprocess.TimeoutExpired as error:
-            if remaining <= timeout:
-                raise Cutoff("deadline while running subprocess") from error
-            raise RunError(f"timed out: {Path(command[0]).name}") from error
-        if code:
-            raise RunError(f"exit {code}: {Path(command[0]).name}")
+    print(f"Starting {log.name}", flush=True)
+    try:
+        with process(command, log, env) as proc:
+            remaining = deadline.remaining()
+            try:
+                code = proc.wait(timeout=min(timeout, remaining))
+            except subprocess.TimeoutExpired as error:
+                if remaining <= timeout:
+                    raise Cutoff("deadline while running subprocess") from error
+                raise RunError(f"timed out: {Path(command[0]).name}") from error
+            if code:
+                raise RunError(f"exit {code}: {Path(command[0]).name}")
+    except (RunError, Cutoff, OSError):
+        show_log_tail(log)
+        raise
+    print(f"Finished {log.name}", flush=True)
 
 
 def url(port, path, timeout=2, body=None):
@@ -132,18 +143,25 @@ def url(port, path, timeout=2, body=None):
         return response.read()
 
 
-def ready(proc, port, path, deadline, seconds=120):
+def ready(proc, port, path, deadline, seconds=120, log=None):
     stop = time.monotonic() + seconds
-    while time.monotonic() < stop:
-        deadline.require(2)
-        if proc.poll() is not None:
-            raise RunError(f"service exited during readiness ({proc.returncode})")
+    with (log.open(errors="replace") if log is not None else nullcontext()) as output:
         try:
-            url(port, path)
-            return
-        except (OSError, URLError):
-            time.sleep(.5)
-    raise RunError("service readiness timed out")
+            while time.monotonic() < stop:
+                if output is not None:
+                    print(output.read(), end="", flush=True)
+                deadline.require(2)
+                if proc.poll() is not None:
+                    raise RunError(f"service exited during readiness ({proc.returncode})")
+                try:
+                    url(port, path)
+                    return
+                except (OSError, URLError):
+                    time.sleep(.5)
+            raise RunError("service readiness timed out")
+        finally:
+            if output is not None:
+                print(output.read(), end="", flush=True)
 
 
 def validate_gpu(gpu, fields, torch_device):
@@ -218,11 +236,37 @@ def effective(data, log, gpu, config, configs=None):
             or model.get("quantization") is not None
             or parallel.get("tensor_parallel_size") != 1):
         raise RunError("effective cache, model or tensor-parallel configuration mismatch")
+    # vLLM's backend enum value is a class path in JSON serialization.
+    # The native version log comes from the actual FlashAttention backend.
     versions = set(re.findall(r"Using FlashAttention version (\d+)", log))
-    backend = str(attention.get("backend")).split(".")[-1]
     target = STUDY["gpu"][gpu]["flash_version"]
-    if backend != "FLASH_ATTN" or versions != {str(target)}:
-        raise RunError("actual FLASH_ATTN backend or native FA version not verified")
+    configured_backend = attention.get("backend")
+    flash_aliases = {
+        "FLASH_ATTN", "FlashAttentionBackend", "FlashAttention",
+        "AttentionBackendEnum.FLASH_ATTN",
+        "vllm.v1.attention.backends.flash_attn.FlashAttentionBackend",
+    }
+    unspecified = {None, "", "auto", "AUTO", "None", "null"}
+    configured_values = ([configured_backend.get(key) for key in ("name", "value")]
+                         if isinstance(configured_backend, dict) else [configured_backend])
+    configured_ok = all(value is None or (isinstance(value, str)
+                        and value in flash_aliases | unspecified) for value in configured_values)
+    # Explicit selection is logged as "Using AttentionBackendEnum.X backend."
+    # Automatic selection is logged as "Using X attention backend out of ...".
+    selected = set(re.findall(r"\bUsing ([\w.]+) attention backend\b", log))
+    selected.update(re.findall(r"\bUsing (AttentionBackendEnum\.\w+) backend\.", log))
+    selected.update(re.findall(
+        r"\bUsing ((?:FLASH|TRITON|TORCH|ROCM|FLEX|XFORMERS)[A-Z0-9_]+) backend\.", log
+    ))
+    requested_version = attention.get("flash_attn_version")
+    if (versions != {str(target)} or selected - flash_aliases
+            or not configured_ok
+            or requested_version not in (None, target, str(target))):
+        raise RunError(
+            f"FLASH_ATTN verification failed: configured={configured_backend!r}, "
+            f"selected={sorted(selected)}, requested_version={requested_version!r}, "
+            f"observed_versions={sorted(versions)}, expected_version={target}"
+        )
     if not compilation.get("cudagraph_mode"):
         raise RunError("CUDA graph mode missing from effective config")
     return {
@@ -237,8 +281,9 @@ def effective(data, log, gpu, config, configs=None):
         )},
         "model": {"dtype": "bfloat16", "max_model_len": model["max_model_len"],
                   "quantization": model.get("quantization"), "tensor_parallel_size": 1},
-        "attention": {"backend": backend, "observed_flash_version": target,
-                      "requested_flash_version": attention.get("flash_attn_version")},
+        "attention": {"backend": "FLASH_ATTN", "configured_backend": configured_backend,
+                      "observed_backends": sorted(selected), "observed_flash_version": target,
+                      "requested_flash_version": requested_version},
         "compilation": {key: compilation.get(key) for key in (
             "mode", "backend", "cudagraph_mode", "cudagraph_capture_sizes",
             "max_cudagraph_capture_size", "cudagraph_num_of_warmups",

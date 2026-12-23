@@ -174,6 +174,27 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(runtime.RunError):
                 runtime.effective(data, "Using FlashAttention version 9", gpu, "C0")
 
+            engine_log = f"Using AttentionBackendEnum.FLASH_ATTN backend.\nUsing FlashAttention version {flash}"
+            class_path = "vllm.v1.attention.backends.flash_attn.FlashAttentionBackend"
+            for serialized in (class_path, "AttentionBackendEnum.FLASH_ATTN", None,
+                               {"name": "FLASH_ATTN", "value": class_path}):
+                data["vllm_config"]["attention_config"]["backend"] = serialized
+                result = runtime.effective(data, engine_log, gpu, "C0")
+                self.assertEqual(result["attention"]["backend"], "FLASH_ATTN")
+                self.assertEqual(result["attention"]["configured_backend"], serialized)
+            data["vllm_config"]["attention_config"]["backend"] = class_path
+            for conflicting in (
+                engine_log + "\nUsing AttentionBackendEnum.FLASHINFER backend.",
+                engine_log + "\nUsing TRITON_ATTN attention backend out of potential backends.",
+                engine_log + "\nUsing FlashAttention version 9",
+                "Using AttentionBackendEnum.FLASH_ATTN backend.",
+            ):
+                with self.assertRaisesRegex(runtime.RunError, "FLASH_ATTN verification failed"):
+                    runtime.effective(data, conflicting, gpu, "C0")
+            data["vllm_config"]["attention_config"]["backend"] = "FLASHINFER"
+            with self.assertRaisesRegex(runtime.RunError, "FLASH_ATTN verification failed"):
+                runtime.effective(data, engine_log, gpu, "C0")
+
     def test_a100_visible_memory_tolerance(self):
         card = [STUDY["gpu"]["a100"]["name"], "81920", "595.112.07", "Disabled", "8.0"]
         props = {"count": 1, "cc": (8, 0), "bf16": True, "mib": 81920 - 767}
