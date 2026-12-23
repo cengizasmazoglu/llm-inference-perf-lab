@@ -174,6 +174,14 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(runtime.RunError):
                 runtime.effective(data, "Using FlashAttention version 9", gpu, "C0")
 
+    def test_a100_visible_memory_tolerance(self):
+        card = [STUDY["gpu"]["a100"]["name"], "81920", "595.112.07", "Disabled", "8.0"]
+        props = {"count": 1, "cc": (8, 0), "bf16": True, "mib": 81920 - 767}
+        self.assertEqual(runtime.validate_gpu("a100", card, props)["memory_mib"], 81920)
+        self.assertEqual(runtime.validate_gpu("a100", card, props | {"mib": 81920 - 2048})["memory_mib"], 81920)
+        with self.assertRaisesRegex(runtime.RunError, "PyTorch CUDA visibility"):
+            runtime.validate_gpu("a100", card, props | {"mib": 81920 - 2049})
+
     def test_failed_launch_and_readiness_timeout(self):
         proc = Mock()
         proc.poll.return_value = 3

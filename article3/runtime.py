@@ -157,7 +157,7 @@ def validate_gpu(gpu, fields, torch_device):
     if int(driver.split(".")[0]) < STUDY["min_cuda_driver_major"]:
         raise RunError("host NVIDIA driver is too old for CUDA 13")
     if (torch_device["count"] != 1 or tuple(torch_device["cc"]) != cc
-            or not torch_device["bf16"] or abs(torch_device["mib"] - total_mib) > 512):
+            or not torch_device["bf16"] or abs(torch_device["mib"] - total_mib) > 2048):
         raise RunError("PyTorch CUDA visibility, memory or BF16 check failed")
     return {"name": name, "memory_mib": total_mib, "driver": driver, "mig": mig, "cc": cc}
 
